@@ -134,7 +134,19 @@ target_link_libraries(tela_os_host PUBLIC Threads::Threads)
 if(UNIX)
   target_link_libraries(tela_os_host PRIVATE ${CMAKE_DL_LIBS})
 elseif(WIN32)
-  target_link_libraries(tela_os_host PRIVATE shell32)
+  target_link_libraries(tela_os_host PRIVATE shell32 ws2_32)
+endif()
+
+add_library(tela_seppia_serve STATIC
+  third_party/seppia_serve/core/os/net.cpp
+  third_party/seppia_serve/serve/task_pool.cpp
+  third_party/seppia_serve/serve/reactor.cpp
+)
+target_include_directories(tela_seppia_serve PUBLIC ${PROJECT_SOURCE_DIR}/third_party/seppia_serve)
+target_compile_definitions(tela_seppia_serve PRIVATE SEPPIA_ENABLE_FAULT_INJECTION=0)
+target_link_libraries(tela_seppia_serve PUBLIC tela_os_host Threads::Threads)
+if(WIN32)
+  target_link_libraries(tela_seppia_serve PUBLIC ws2_32)
 endif()
 
 add_library(tela_text STATIC
@@ -147,35 +159,103 @@ target_include_directories(tela_text PUBLIC src)
 target_include_directories(tela_text SYSTEM PRIVATE third_party)
 target_link_libraries(tela_text PUBLIC tela_os_host tela_seppia_text PRIVATE tela_utf8proc)
 
-add_library(tela_admission_host STATIC src/core/admission.cpp src/core/capacity_host.cpp)
-target_include_directories(tela_admission_host PUBLIC src include)
-
-add_library(tela_memory_plan_host STATIC src/gpu/memory_plan.cpp)
-target_include_directories(tela_memory_plan_host PUBLIC src include)
-target_link_libraries(tela_memory_plan_host PUBLIC tela_admission_host)
-
-add_library(tela_core STATIC
-  src/core/arena.cpp
-  src/core/capacity.cpp
-  src/core/check.cpp
+# The host libraries: no GPU code, so their tests link nothing else.
+add_library(tela_core_host STATIC
+  src/core/admission.cpp
+  src/core/capacity_host.cpp
   src/core/fetch.cpp
-  src/core/heap.cpp
   src/core/log.cpp
   src/core/os/fs.cpp
   src/core/os/iommu.cpp
   src/core/os/mem.cpp
   src/core/os/nvml.cpp
   src/core/perf.cpp
-  src/core/pinned_uploader.cpp
-  src/core/ring.cpp
   src/core/safetensors.cpp
   src/core/spill_file.cpp
+)
+target_include_directories(tela_core_host PUBLIC src include)
+target_include_directories(tela_core_host SYSTEM PRIVATE third_party)
+target_link_libraries(tela_core_host PUBLIC tela_os_host)
+if(WIN32)  # core/os/mem.cpp asks clang's runtime for the CPU's features; only HIP targets link it on their own
+  execute_process(COMMAND "${CMAKE_CXX_COMPILER}" --rtlib=compiler-rt -print-libgcc-file-name
+                  OUTPUT_VARIABLE _clang_rt OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+  file(TO_CMAKE_PATH "${_clang_rt}" _clang_rt)
+  target_link_libraries(tela_core_host PUBLIC "${_clang_rt}")
+endif()
+
+add_library(tela_types_host STATIC src/lora/keys.cpp src/lora/stack.cpp)
+target_include_directories(tela_types_host PUBLIC src include)
+target_link_libraries(tela_types_host PUBLIC tela_core_host)
+
+add_library(tela_memory_plan_host STATIC src/gpu/memory_plan.cpp src/gpu/profile_host.cpp)
+target_include_directories(tela_memory_plan_host PUBLIC src include)
+target_link_libraries(tela_memory_plan_host PUBLIC tela_core_host tela_types_host)
+
+add_library(tela_media_host STATIC
+  src/models/common/fit.cpp
+  src/engine/media.cpp
+  src/engine/media/png.cpp
+  src/engine/media/stream.cpp
+)
+target_include_directories(tela_media_host PUBLIC src include)
+target_include_directories(tela_media_host SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_media_host PRIVATE TELA_STATIC)
+target_link_libraries(tela_media_host PUBLIC tela_memory_plan_host)
+
+add_library(tela_options_host STATIC
+  src/models/common/dial.cpp
+  src/models/common/spectral.cpp
+  src/engine/options.cpp
+  src/engine/probe_host.cpp
+)
+target_include_directories(tela_options_host PUBLIC src include)
+target_include_directories(tela_options_host SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_options_host PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
+target_link_libraries(tela_options_host PUBLIC tela_media_host)
+
+add_library(tela_spec_host STATIC src/spec/render_spec.cpp src/spec/shots.cpp)
+target_include_directories(tela_spec_host PUBLIC src include)
+target_include_directories(tela_spec_host SYSTEM PUBLIC third_party)
+target_compile_definitions(tela_spec_host PRIVATE TELA_STATIC)
+target_link_libraries(tela_spec_host PUBLIC tela_options_host)
+
+add_library(tela_families_stub_host STATIC src/engine/families_stub_host.cpp)
+target_include_directories(tela_families_stub_host PUBLIC src include)
+target_link_libraries(tela_families_stub_host PUBLIC tela_core_host)
+
+add_library(tela_serve_host STATIC
+  src/serve/admin.cpp
+  src/serve/http.cpp
+  src/serve/images.cpp
+  src/serve/jobs.cpp
+  src/serve/multipart.cpp
+  src/serve/protocol.cpp
+  src/serve/router.cpp
+  src/serve/videos.cpp
+)
+target_include_directories(tela_serve_host PUBLIC src include)
+target_include_directories(tela_serve_host SYSTEM PUBLIC third_party)
+target_link_libraries(tela_serve_host PUBLIC tela_core_host tela_spec_host tela_seppia_serve)
+
+add_library(tela_ideogram4_preview STATIC src/models/ideogram4/preview.cpp)
+target_include_directories(tela_ideogram4_preview PUBLIC src include)
+target_link_libraries(tela_ideogram4_preview PUBLIC tela_core_host)
+
+add_library(tela_core STATIC
+  src/core/arena.cpp
+  src/core/capacity.cpp
+  src/core/check.cpp
+  src/core/heap.cpp
+  src/core/pinned_uploader.cpp
+  src/core/ring.cpp
+  src/core/safetensors_cuda.cpp
+  src/core/spill_file_cuda.cpp
   # vram.cpp: cudaMemGetInfo net of other processes' VRAM (D3DKMT segment statistics on Windows).
   ${PROJECT_SOURCE_DIR}/hip/src/vram.cpp
 )
 target_include_directories(tela_core PUBLIC src include)
 target_include_directories(tela_core SYSTEM PRIVATE third_party)
-target_link_libraries(tela_core PUBLIC tela_os_host tela_admission_host hip::host)
+target_link_libraries(tela_core PUBLIC tela_core_host hip::host)
 if(UNIX)
   target_link_libraries(tela_core PRIVATE ${CMAKE_DL_LIBS})
 elseif(WIN32)
@@ -205,8 +285,9 @@ target_link_libraries(tela_gpu PUBLIC tela_memory_plan_host tela_kernels)
 tela_library(tela_plan src/plan/*.cpp src/plan/*.cu)
 target_link_libraries(tela_plan PUBLIC tela_kernels)
 
-tela_library(tela_lora src/lora/*.cpp src/lora/*.cu)
-target_link_libraries(tela_lora PUBLIC tela_kernels)
+tela_hip_sources(src/lora/branch.cu src/lora/fold.cu)
+add_library(tela_lora STATIC src/lora/upload.cpp src/lora/branch.cu src/lora/fold.cu)
+target_link_libraries(tela_lora PUBLIC tela_types_host tela_kernels)
 target_include_directories(tela_lora SYSTEM PRIVATE third_party)
 
 add_library(tela_nn STATIC src/nn/norm.cpp src/nn/linear.cpp src/nn/mlp.cpp)
@@ -220,7 +301,6 @@ endfunction()
 
 tela_hip_library(tela_common
   src/models/common/blob_store.cpp
-  src/models/common/dial.cpp
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
   src/models/common/liteca.cpp
@@ -228,27 +308,18 @@ tela_hip_library(tela_common
   src/models/common/plato_key.cpp
   src/models/common/sampler.cu
   src/models/common/guidance.cu
-  src/models/common/spectral.cpp
   src/models/common/spectral_kernels.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
-  src/models/common/fit.cpp
   src/models/common/tile.cpp
   src/models/common/resample.cpp
 )
-target_link_libraries(tela_common PUBLIC tela_nn tela_gpu tela_plan tela_text)
+target_link_libraries(tela_common PUBLIC tela_nn tela_gpu tela_plan tela_text tela_options_host)
 target_include_directories(tela_common SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_common PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 
-add_library(tela_engine_util STATIC
-  src/engine/options.cpp
-  src/engine/banner.cpp
-  src/engine/media.cpp
-  src/engine/media/png.cpp
-  src/engine/media/stream.cpp
-  src/engine/inpaint.cpp
-)
-target_link_libraries(tela_engine_util PUBLIC tela_common)
+add_library(tela_engine_util STATIC src/engine/banner.cpp src/engine/inpaint.cpp)
+target_link_libraries(tela_engine_util PUBLIC tela_common tela_options_host)
 target_include_directories(tela_engine_util SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_engine_util PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 
@@ -379,7 +450,7 @@ tela_hip_library(tela_ideogram4
   src/models/ideogram4/kernels/ops.cu
   src/models/ideogram4/kernels/attn_d256.cu
 )
-target_link_libraries(tela_ideogram4 PUBLIC tela_qwen3vl tela_engine_util)
+target_link_libraries(tela_ideogram4 PUBLIC tela_qwen3vl tela_engine_util tela_ideogram4_preview)
 target_include_directories(tela_ideogram4 SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 
@@ -421,33 +492,16 @@ add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
 target_compile_definitions(tela_engine PUBLIC TELA_STATIC)
 
-add_library(tela_httplib INTERFACE)
-target_include_directories(tela_httplib SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
-target_link_libraries(tela_httplib INTERFACE Threads::Threads)
-if(WIN32)
-  target_link_libraries(tela_httplib INTERFACE ws2_32 crypt32)
-endif()
-add_library(httplib::httplib ALIAS tela_httplib)
-
-# serve/studio.cpp and studio_*.cpp are tela studio: its /studio/* routes, hub, queue and store.
 add_library(tela_cli_support STATIC
   apps/tela/decode.cpp
-  apps/tela/render_spec.cpp
-  apps/tela/shots.cpp
   apps/tela/pull.cpp
-  apps/tela/serve/jobs.cpp
-  apps/tela/serve/routes.cpp
-  apps/tela/serve/http.cpp
-  apps/tela/serve/preview.cpp
+  apps/tela/serve.cpp
+  apps/tela/serve_cuda.cpp
   apps/tela/preview.cpp
-  apps/tela/serve/studio.cpp
-  apps/tela/studio_hub.cpp
-  apps/tela/studio_queue.cpp
-  apps/tela/studio_store.cpp
 )
-target_include_directories(tela_cli_support PUBLIC ${PROJECT_SOURCE_DIR}/apps/tela)
+target_include_directories(tela_cli_support PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/apps/tela)
 target_include_directories(tela_cli_support SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
-target_link_libraries(tela_cli_support PUBLIC tela_engine httplib::httplib)
+target_link_libraries(tela_cli_support PUBLIC tela_serve_host tela_spec_host tela_engine)
 
 add_executable(tela-cli
   apps/tela/main.cpp
@@ -463,18 +517,6 @@ if(WIN32)
   target_sources(tela-cli PRIVATE apps/tela/tela.manifest)  # UTF-8 code page, long paths
 endif()
 
-# The studio page, embedded in tela.exe as byte arrays (generated/studio_assets.h).
-set(_studio_assets ${PROJECT_SOURCE_DIR}/apps/tela/studio/index.html ${PROJECT_SOURCE_DIR}/apps/tela/studio/studio.css
-                   ${PROJECT_SOURCE_DIR}/apps/tela/studio/studio.js)
-set(_studio_header ${CMAKE_BINARY_DIR}/generated/studio_assets.h)
-add_custom_command(OUTPUT ${_studio_header}
-  COMMAND ${CMAKE_COMMAND} -DOUT=${_studio_header} "-DASSETS=${_studio_assets}" -P ${PROJECT_SOURCE_DIR}/cmake/embed_assets.cmake
-  DEPENDS ${_studio_assets} ${PROJECT_SOURCE_DIR}/cmake/embed_assets.cmake
-  COMMENT "Embedding the studio page" VERBATIM)
-add_custom_target(studio_assets DEPENDS ${_studio_header})
-set_source_files_properties(apps/tela/serve/studio.cpp PROPERTIES
-  OBJECT_DEPENDS ${_studio_header} INCLUDE_DIRECTORIES ${CMAKE_BINARY_DIR}/generated)
-
 add_executable(tela-validate apps/validate/main.cpp)
 target_link_libraries(tela-validate PRIVATE tela_engine)
 
@@ -485,6 +527,11 @@ if(TELA_TESTS)
     ${PROJECT_SOURCE_DIR}/tests ${PROJECT_SOURCE_DIR}/apps/tela ${PROJECT_SOURCE_DIR}/apps/bench)
   target_include_directories(tela_test_support SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}/third_party)
   target_link_libraries(tela_test_support INTERFACE tela_gpu)
+  # For tests of the host libraries. They must not link tela_engine, whose model registry the stub one replaces.
+  add_library(tela_host_test_support INTERFACE)
+  target_include_directories(tela_host_test_support INTERFACE ${PROJECT_SOURCE_DIR}/tests)
+  target_include_directories(tela_host_test_support SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}/third_party)
+  target_link_libraries(tela_host_test_support INTERFACE tela_memory_plan_host)
 
   tela_hip_sources(tests/common/test_kernels.cu)
   add_library(test_common_kernels STATIC tests/common/test_kernels.cu)
@@ -505,6 +552,47 @@ if(TELA_TESTS)
     endif()
   endfunction()
 
+  function(tela_add_host_test name rel_src)
+    add_executable(test_${name} "${PROJECT_SOURCE_DIR}/${rel_src}")
+    target_link_libraries(test_${name} PRIVATE ${ARGN} tela_host_test_support)
+    add_test(NAME ${name} COMMAND test_${name})
+    set_tests_properties(${name} PROPERTIES LABELS cpu SKIP_RETURN_CODE 77)
+  endfunction()
+
+  set(_serve_libs tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
+  tela_add_host_test(core_admission tests/cpu/core/admission.cpp tela_core_host)
+  tela_add_host_test(core_bf16 tests/cpu/core/core_bf16.cpp tela_core_host)
+  tela_add_host_test(core_fetch tests/cpu/core/core_fetch.cpp tela_core_host)
+  tela_add_host_test(core_file_reader_and_json tests/cpu/core/core_file_reader_and_json.cpp tela_memory_plan_host)
+  tela_add_host_test(core_log tests/cpu/core/core_log.cpp tela_core_host)
+  tela_add_host_test(core_os_net tests/cpu/core/core_os_net.cpp tela_seppia_serve)
+  tela_add_host_test(os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core_host)
+  tela_add_host_test(ideogram4_preview tests/cpu/models/ideogram4_preview.cpp tela_ideogram4_preview)
+  tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
+  tela_add_host_test(regression_seeds tests/cpu/core/regression_seeds.cpp tela_core_host)
+  target_compile_definitions(test_regression_seeds PRIVATE TELA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+  tela_add_host_test(planner_properties tests/cpu/gpu/planner_properties.cpp tela_memory_plan_host)
+  tela_add_host_test(residency tests/cpu/gpu/residency.cpp tela_memory_plan_host)
+  tela_add_host_test(serve_admin tests/cpu/serve/admin.cpp ${_serve_libs})
+  tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp ${_serve_libs})
+  target_compile_definitions(test_serve_async_sse PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
+  tela_add_host_test(serve_multipart tests/cpu/serve/multipart.cpp ${_serve_libs})
+  target_compile_definitions(test_serve_multipart PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
+  tela_add_host_test(serve_queue tests/cpu/serve/queue.cpp ${_serve_libs})
+  tela_add_host_test(serve_route_contract tests/cpu/serve/route_contract.cpp ${_serve_libs})
+  tela_add_host_test(serve_router tests/cpu/serve/router.cpp ${_serve_libs})
+  tela_add_host_test(wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_memory_plan_host)
+  tela_add_host_test(tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_text)
+  tela_add_host_test(tokenizer_encode_pool_threads_matrix tests/cpu/text/tokenizer_encode_pool_threads_matrix.cpp tela_text)
+  tela_add_host_test(tokenizer_sp_parallel_oracle tests/cpu/text/tokenizer_sp_parallel_oracle.cpp tela_text)
+  tela_add_host_test(tokenizer_encode_pool_tsan_torture tests/cpu/text/tokenizer_encode_pool_tsan_torture.cpp tela_text)
+  tela_add_host_test(tokenizer_cpu_topology_cgroup tests/cpu/text/tokenizer_cpu_topology_cgroup.cpp tela_text tela_core_host)
+  add_executable(test_c_abi_layout_c11 tests/cpu/abi/c_abi_layout_c11.c)
+  target_include_directories(test_c_abi_layout_c11 PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  set_target_properties(test_c_abi_layout_c11 PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+  add_test(NAME c_abi_layout_c11 COMMAND test_c_abi_layout_c11)
+  set_tests_properties(c_abi_layout_c11 PROPERTIES LABELS cpu)
+
   # CPU tests: the CUDA build's list, without the ones that need the tela / tela_w4a4 shared libraries
   # (kernels_w4a4_c, c_abi_concurrency, c_abi_smoke, abi_exports), which this build does not make.
   # tokenizer_cpu_topology_cgroup skips its tela.dll unload check for the same reason.
@@ -517,18 +605,11 @@ if(TELA_TESTS)
   tela_add_test(cpu cli_combinations tests/cpu/cli/cli_combinations.cpp tela_cli_support)
   add_dependencies(test_cli_combinations tela-cli)
   tela_add_test(cpu concurrency tests/cpu/core/concurrency.cpp tela_cli_support)
-  tela_add_test(cpu core_admission tests/cpu/core/admission.cpp tela_core)
   tela_add_test(cpu core_arena tests/cpu/core/core_arena.cpp tela_core)
-  tela_add_test(cpu core_bf16 tests/cpu/core/core_bf16.cpp tela_core)
   tela_add_test(cpu core_duty tests/cpu/core/core_duty.cpp tela_core)
-  tela_add_test(cpu core_fetch tests/cpu/core/core_fetch.cpp tela_core)
-  tela_add_test(cpu core_log tests/cpu/core/core_log.cpp tela_core)
   tela_add_test(cpu core_oom_report tests/cpu/core/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core/core_os.cpp tela_core)
-  tela_add_test(cpu os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core)
-  tela_add_test(cpu nvml_fault tests/cpu/core/nvml_fault.cpp tela_core)
   tela_add_test(cpu pinned_reserved_ledger tests/cpu/core/pinned_reserved_ledger.cpp tela_core tela_gpu)
-  tela_add_test(cpu wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_gpu tela_memory_plan_host)
   tela_add_test(cpu host_budget_matrix tests/cpu/gpu/host_budget_matrix.cpp tela_core)
   tela_add_test(cpu core_perf tests/cpu/core/core_perf.cpp tela_core)
   tela_add_test(cpu fastpath_contracts tests/cpu/engine/fastpath_contracts.cpp tela_cli_support)
@@ -563,10 +644,6 @@ if(TELA_TESTS)
   tela_add_test(cpu serve_auth tests/cpu/serve/serve_auth.cpp tela_cli_support)
   add_dependencies(test_serve_auth tela-cli)
   tela_add_test(cpu engine_switch_cpu tests/cpu/engine/engine_switch_cpu.cpp tela_engine_util)
-  tela_add_test(cpu studio_hub tests/cpu/serve/studio_hub.cpp tela_cli_support)
-  tela_add_test(cpu studio_queue tests/cpu/serve/studio_queue.cpp tela_cli_support)
-  tela_add_test(cpu studio_store tests/cpu/serve/studio_store.cpp tela_cli_support)
-  tela_add_test(cpu studio_serve tests/cpu/serve/studio_serve.cpp tela_cli_support)
   tela_add_test(cpu gpu_pick tests/cpu/gpu/gpu_pick.cpp tela_gpu tela_engine)
   tela_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels/kernels_linear_int4_hsvd.cpp tela_kernels)
   tela_add_test(cpu kernels_nvfp4_format tests/cpu/kernels/kernels_nvfp4_format.cpp tela_kernels tela_engine)
@@ -603,15 +680,9 @@ if(TELA_TESTS)
   tela_add_test(cpu vae_image tests/cpu/models/vae_image.cpp tela_h3_video_vae tela_cli_support)
   tela_add_test(cpu h3_preview_tae tests/cpu/models/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_engine tela_cli_support)
   tela_add_test(cpu vram_pick tests/cpu/gpu/vram_pick.cpp tela_memory_plan_host tela_core)
-  tela_add_test(cpu planner_properties tests/cpu/gpu/planner_properties.cpp tela_memory_plan_host)
   tela_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/core/spill_file.cpp tela_core)
   tela_add_test(cpu spill_borrow_complement tests/cpu/gpu/spill_borrow_complement.cpp tela_h3_dit)
   tela_add_test(cpu safetensors_prefix_filter tests/cpu/core/safetensors_prefix_filter.cpp tela_core)
-  tela_add_test(cpu tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_text)
-  tela_add_test(cpu tokenizer_encode_pool_threads_matrix tests/cpu/text/tokenizer_encode_pool_threads_matrix.cpp tela_text)
-  tela_add_test(cpu tokenizer_sp_parallel_oracle tests/cpu/text/tokenizer_sp_parallel_oracle.cpp tela_text)
-  tela_add_test(cpu tokenizer_encode_pool_tsan_torture tests/cpu/text/tokenizer_encode_pool_tsan_torture.cpp tela_text)
-  tela_add_test(cpu tokenizer_cpu_topology_cgroup tests/cpu/text/tokenizer_cpu_topology_cgroup.cpp tela_text tela_core)
   tela_add_test(cpu regressions_v0518 tests/cpu/models/regressions_v0518.cpp tela_qwen3vl tela_cli_support)
   add_dependencies(test_regressions_v0518 tela-cli)
   tela_add_test(cpu convrot_quant_ssot tests/cpu/kernels/convrot_quant_ssot.cpp tela_common)
@@ -620,7 +691,6 @@ if(TELA_TESTS)
   tela_add_test(cpu relayvsr_probe_and_validation tests/cpu/models/relayvsr_probe_and_validation.cpp tela_relayvsr)
   tela_add_test(cpu relayvsr_schedule_and_rope tests/cpu/models/relayvsr_schedule_and_rope.cpp tela_relayvsr)
   tela_add_test(cpu upscaler_cli_and_policy tests/cpu/cli/upscaler_cli_and_policy.cpp tela_cli_support)
-  tela_add_test(cpu residency tests/cpu/gpu/residency.cpp tela_memory_plan_host tela_core)
   tela_add_test(cpu release_matrix tests/cpu/engine/release_matrix.cpp tela_engine tela_ideogram4 tela_seedvr2 tela_relayvsr tela_qwen3vl)
   tela_add_test(cpu health_residency tests/cpu/serve/health_residency.cpp tela_cli_support)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/models/latent_upscaler_cpu.cpp tela_cli_support)
@@ -638,9 +708,15 @@ if(TELA_TESTS)
     concurrency
     core_admission
     core_duty
+    core_os_net
     core_oom_report
     engine_interactions
     engine_serve
+    serve_admin
+    serve_async_sse
+    serve_queue
+    serve_route_contract
+    serve_router
     multirequest_media_matrix
     fastpath_contracts
     h3_preview_tae
@@ -657,6 +733,7 @@ if(TELA_TESTS)
   # GPU kernel parity tests: the oracle for the port (each compares a kernel against a reference).
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 h3_dynamic_adaln_rank tests/l0/h3_dynamic_adaln_rank.cpp tela_h3_dit tela_lora tela_common)
+  tela_add_test(l0 l0_harness_smoke tests/l0/l0_harness_smoke.cpp)
   tela_add_test(l0 core_heap tests/l0/core_heap.cu tela_core tela_gpu)
   tela_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp tela_core)
   tela_add_test(l0 core_heap_lifecycle tests/l0/core_heap_lifecycle.cpp tela_engine)

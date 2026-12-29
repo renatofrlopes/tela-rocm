@@ -74,6 +74,8 @@ CASES = (
     Case("utf8-path-loader-ok", "utf8_path_loader_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /   1 dirty files")),
     Case("java-slop-name-bad", "java_slop_name_bad", ("--strict",), 1, ("java_slop_name", "CacheManager", "ServeOptionPolicy")),
     Case("java-slop-name-ok", "java_slop_name_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /")),
+    Case("serve-layer-bad", "serve_layer_bad", ("--strict",), 1, ("layer_violation", "serve includes")),
+    Case("serve-layer-ok", "serve_layer_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /   1 dirty files")),
     Case("per-file-hits-printed", "dirty", (), 0, ("--- 1_kernels", "src/kernels/bad.cu", "[marker]")),
 )
 
@@ -378,6 +380,35 @@ def make_repo(root: Path, layout: str) -> Path:
             encoding="utf-8",
         )
         return root
+    if layout == "serve_layer_bad":
+        srv = root / "native" / "src" / "serve"
+        srv.mkdir(parents=True, exist_ok=True)
+        (root / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_serve_host STATIC src/serve/bad.cpp)\n",
+            encoding="utf-8",
+        )
+        (srv / "bad.cpp").write_text(
+            '#include "kernels/linear/types.h"\n'
+            '#include "models/h3/config.h"\n'
+            "#include <cuda_runtime.h>\n"
+            + CLEAN_CU,
+            encoding="utf-8",
+        )
+        return root
+    if layout == "serve_layer_ok":
+        srv = root / "native" / "src" / "serve"
+        srv.mkdir(parents=True, exist_ok=True)
+        (root / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_serve_host STATIC src/serve/ok.cpp)\n",
+            encoding="utf-8",
+        )
+        (srv / "ok.cpp").write_text(
+            '#include "core/os.h"\n'
+            '#include "models/common/fit.h"\n'
+            + CLEAN_CU,
+            encoding="utf-8",
+        )
+        return root
     raise AssertionError(f"unknown layout {layout}")
 
 
@@ -443,11 +474,17 @@ def main() -> int:
         checks += 1
         repo = make_repo(base / "stale-missing-detail", "stale_allowlist_bad")
         orig_allow = ss.SLOP_FILENAME_ALLOWLIST
+        orig_host_allow = ss.HOST_SPLIT_FILENAME_ALLOWLIST
+        orig_cb_allow = ss.CALLBACK_BAG_ALLOWLIST
         try:
             ss.SLOP_FILENAME_ALLOWLIST = frozenset({"src/models/common/ghost_helpers.h"})
+            ss.HOST_SPLIT_FILENAME_ALLOWLIST = frozenset()
+            ss.CALLBACK_BAG_ALLOWLIST = frozenset()
             report = ss.scan_repo(repo, check_stale_allowlists=True)
         finally:
             ss.SLOP_FILENAME_ALLOWLIST = orig_allow
+            ss.HOST_SPLIT_FILENAME_ALLOWLIST = orig_host_allow
+            ss.CALLBACK_BAG_ALLOWLIST = orig_cb_allow
         has_missing = any(
             h["rule"] == "stale_allowlist" and "missing/deleted" in h["detail"]
             for files in report.get("slices", {}).values()
@@ -636,6 +673,123 @@ def main() -> int:
         if not ok_ex:
             failures += 1
             print(f"  out={out_ex[:400]}")
+
+        # Wave 4B anti-slop ratchets: cuda_ifdef_in_shared_header, CANONICAL_SERVE_FILENAME_DENYLIST,
+        # callback_bag_struct, host_split_filename (incl. ratcheted baseline allowlists).
+        checks += 1
+        w4_repo = base / "wave4b-ratchets"
+        (w4_repo / "native" / "src" / "engine").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "spec").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "serve").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "models" / "common").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "tests").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "engine" / "foo_host.cpp").write_text("namespace tela::engine {}\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "engine" / "baz_cuda.cpp").write_text("namespace tela::engine {}\n", encoding="utf-8")
+        (w4_repo / "native" / "tests" / "bar_core.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "serve" / "async_server.h").write_text("#pragma once\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "serve" / "stats_history.cpp").write_text("namespace tela::serve {}\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "engine" / "bag.h").write_text(
+            "#pragma once\n"
+            "#include <functional>\n"
+            "#include <optional>\n"
+            "#include <vector>\n"
+            "namespace tela::engine {\n"
+            "struct BadOps {\n"
+            "  std::function<void()> a;\n"
+            "  std::function<int(int)> b;\n"
+            "  std::function<bool()> c;\n"
+            "};\n"
+            "struct WrappedNestedOps {\n"
+            "  void noop() { int v = 1; (void)v; }\n"
+            " public:\n"
+            "  std::function<std::optional<int>(int)> first;\n"
+            "  std::function<std::vector<int>(int,\n"
+            "                                 int)> second;\n"
+            "  std::function<void()> third{};\n"
+            "};\n"
+            "struct TwoCallbacksAndMethodsOk {\n"
+            "  std::function<void()> a;\n"
+            "  std::function<void()> b;\n"
+            "  std::function<int()> make_fn() const;\n"
+            "  std::function<int()> make_inline() const { return {}; }\n"
+            "  using CallbackAlias = std::function<void()>;\n"
+            "};\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "spec" / "bad_ifdef.h").write_text(
+            "#pragma once\n"
+            "#ifdef TELA_HAS_CUDA\n"
+            "int x();\n"
+            "#elif defined(TELA_HAS_CUDA)\n"
+            "int x2();\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "spec" / "bad_ifndef.hpp").write_text(
+            "#pragma once\n"
+            "#ifndef TELA_HAS_CUDA\n"
+            "int z();\n"
+            "#endif\n"
+            "#if defined( TELA_HAS_CUDA )\n"
+            "int z2();\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "models" / "common" / "bad_seppia_ifdef.h").write_text(
+            "#pragma once\n"
+            "#if defined(SEPPIA_HAS_CUDA)\n"
+            "int y();\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "serve" / "ok_clean.h").write_text("#pragma once\nint ok();\n", encoding="utf-8")
+        w4_rep = ss.scan_repo(w4_repo, include_tests=True, check_stale_allowlists=False)
+        w4_rc = w4_rep.get("rule_counts", {})
+        w4_ok = (
+            w4_rc.get("host_split_filename", 0) == 3
+            and w4_rc.get("canonical_filename", 0) == 2
+            and w4_rc.get("callback_bag_struct", 0) == 2
+            and w4_rc.get("cuda_ifdef_in_shared_header", 0) == 5
+        )
+        print(f"{'PASS' if w4_ok else 'FAIL'} wave4b-anti-slop-ratchets: rules={w4_rc}")
+        if not w4_ok:
+            failures += 1
+
+        # Verify stale_allowlist catches retired HOST_SPLIT_FILENAME_ALLOWLIST and CALLBACK_BAG_ALLOWLIST entries
+        # and merges hits into existing dirty file entries without double-counting dirty_files.
+        checks += 1
+        stale_repo = base / "wave4b-stale"
+        (stale_repo / "native" / "src" / "core").mkdir(parents=True, exist_ok=True)
+        (stale_repo / "native" / "src" / "serve").mkdir(parents=True, exist_ok=True)
+        (stale_repo / "native" / "src" / "core" / "clean.h").write_text("#pragma once\n", encoding="utf-8")
+        (stale_repo / "native" / "src" / "serve" / "protocol.h").write_text(
+            "#pragma once\n"
+            "#ifdef TELA_HAS_CUDA\n"
+            "struct FileReadOps {};\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        stale_rep = ss.scan_repo(stale_repo, include_tests=True, check_stale_allowlists=True)
+        stale_rc = stale_rep.get("rule_counts", {})
+        expected_stale = len(ss.HOST_SPLIT_FILENAME_ALLOWLIST) + len(ss.CALLBACK_BAG_ALLOWLIST)
+        proto_entries = [
+            e
+            for files in stale_rep.get("slices", {}).values()
+            for e in files
+            if e["file"] == "native/src/serve/protocol.h"
+        ]
+        stale_ok = (
+            stale_rc.get("stale_allowlist", 0) == expected_stale
+            and len(proto_entries) == 1
+            and {h["rule"] for h in proto_entries[0]["hits"]} == {"cuda_ifdef_in_shared_header", "stale_allowlist"}
+        )
+        print(
+            f"{'PASS' if stale_ok else 'FAIL'} wave4b-stale-allowlist-ratchet: "
+            f"got={stale_rc.get('stale_allowlist', 0)} expected={expected_stale} proto_entries={len(proto_entries)}"
+        )
+        if not stale_ok:
+            failures += 1
 
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0
