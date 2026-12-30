@@ -488,9 +488,15 @@ void test_full_route_contract() {
         tela::serve_test::request(port, "POST", "/free", std::span<const Header>(&auth_hdr, 1), big_free);
     require(free_413.status == 413, "POST /free > 64 KiB must early-reject with 413");
 
-    const std::string big_vid((std::size_t{1} << 20) + 1024, 'y');
-    const ClientResponse vid_413 =
-        tela::serve_test::request(port, "POST", "/v1/videos", auth_json_reqid, big_vid);
+    // tela-rocm: headers only. The server drains 256 KiB after a 413, so a longer body can reset the connection first.
+    auto vid_sock = tela::serve_test::OwnedSocket::connect(port, 5000);
+    const std::string vid_head = "POST /v1/videos HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                 "Authorization: Bearer secret-key-123\r\n"
+                                 "Content-Type: application/json\r\nContent-Length: " +
+                                 std::to_string((std::size_t{1} << 20) + 1024) + "\r\nConnection: close\r\n\r\n";
+    require(tela::serve_test::send_all(vid_sock.get(), vid_head, 5000), "send oversized video headers");
+    std::string vid_carry;
+    const ClientResponse vid_413 = tela::serve_test::read_response(vid_sock.get(), vid_carry, 5000);
     require(vid_413.status == 413, "POST /v1/videos > max_body_mb must early-reject with 413");
 
     const ClientResponse metrics = tela::serve_test::request(port, "GET", "/metrics");
