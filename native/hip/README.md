@@ -278,5 +278,6 @@ The license (BUSL-1.1) covers modified copies too. Every changed upstream file i
   - `native/apps/tela/serve_cuda.h` and `serve_cuda.cpp`: the render's progress, memory and turn, passed to the studio.
   - The studio itself is new code: `apps/tela/studio.cpp`, `studio_serve.h`, `studio_hub.*`, `studio_queue.*`, `studio_store.*`, `apps/tela/studio/` and `tests/cpu/serve/studio_*.cpp`.
 - `.github/workflows/release.yml`: runs only in `sfumato-ai/tela`, because it attaches CUDA archives to every `v*` tag's release.
+- `scripts/style_scan.py`, `scripts/premerge_gate.py` and `.github/workflows/ci.yml`: the unused-symbol check skips symbols that an upstream merge brought in unchanged. It finds them by fetching upstream's `main`.
 - `.github/workflows/cla.yml`: the CLA check runs only in `sfumato-ai/tela`, because the CLA is Sfumato AI's; in this fork it is skipped.
 - `skills/tela/SKILL.md`: the AMD build section. `README.md`: the fork note. `.gitignore`: local model, output and cache roots.

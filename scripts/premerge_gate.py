@@ -93,6 +93,12 @@ def _detect_dead_wiring_base() -> str | None:
     return None
 
 
+def _detect_merged_upstream() -> str | None:
+    """tela-rocm: the newest sfumato-ai/tela commit in HEAD, or None without an `upstream` remote (then nothing is skipped)."""
+    mb = subprocess.run(["git", "merge-base", "refs/remotes/upstream/main", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    return mb.stdout.strip() or None if mb.returncode == 0 else None
+
+
 def _detect_spills_baseline(build_dir: Path, explicit: str | None) -> str | None:
     if explicit is not None:
         return explicit if explicit.strip() else None
@@ -191,6 +197,8 @@ def step_lint(base: str | None = None) -> None:
     style_cmd = [py, "scripts/style_scan.py", ".", "--include-tests", "--strict"]
     if dw_base:
         style_cmd += ["--check-dead-wiring", dw_base]
+        if upstream := _detect_merged_upstream():  # tela-rocm
+            style_cmd += ["--dead-wiring-upstream", upstream]
     cmds: list[list[str]] = [
         style_cmd,
         [py, "scripts/perf_lint.py", "--strict"],

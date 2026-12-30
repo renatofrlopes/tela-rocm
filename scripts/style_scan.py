@@ -2025,6 +2025,7 @@ def find_dead_wiring(
     base_ref: str,
     prod_texts: dict[str, str],
     head_ref: str | None = None,
+    upstream_ref: str | None = None,
 ) -> list[dict]:
     resolved_base = _resolve_git_base(root, base_ref)
     added_by_file, new_files, old_paths = _git_added_src_lines(root, resolved_base, pfx, head_ref=head_ref)
@@ -2172,9 +2173,24 @@ def find_dead_wiring(
                     dead_spans_by_file[c.file].append(c.body_span)
                 changed_fp = True
 
+    # tela-rocm: a fork's merge brings in upstream's own unused symbols. One is skipped only if every line of it is upstream's.
+    changed_since_upstream: dict[str, set[int]] = {}
+    if upstream_ref is not None and dead_indices:
+        changed_since_upstream, _, _ = _git_added_src_lines(root, upstream_ref, pfx, head_ref=head_ref)
+
+    def _is_upstreams(c: _SymbolDecl) -> bool:
+        if upstream_ref is None:
+            return False
+        last = c.line
+        if c.body_span is not None:
+            last = max(last, get_parsed(c.file)[1].count("\n", 0, c.body_span[1]) + 1)
+        return changed_since_upstream.get(c.file, set()).isdisjoint(range(c.line, last + 1))
+
     chosen: dict[tuple[str, str, str], _SymbolDecl] = {}
     for idx in sorted(dead_indices):
         c = active[idx]
+        if _is_upstreams(c):
+            continue
         key = (c.kind, c.file if c.is_internal else "", c.qualified_name)
         prev = chosen.get(key)
         if prev is None or (c.is_definition and not prev.is_definition):
@@ -2201,6 +2217,7 @@ def scan_repo(
     diff_base: str | None = None,
     check_stale_allowlists: bool | None = None,
     dead_wiring_base: str | None = None,
+    dead_wiring_upstream: str | None = None,
     enable_ctest_labels: bool = True,
 ) -> dict:
     slices = build_slices(root)
@@ -2284,7 +2301,7 @@ def scan_repo(
     effective_dw_base = dead_wiring_base if dead_wiring_base is not None else diff_base
     dead_wiring: list[dict] = []
     if effective_dw_base:
-        dead_wiring = find_dead_wiring(root, pfx, effective_dw_base, prod_cpp_texts)
+        dead_wiring = find_dead_wiring(root, pfx, effective_dw_base, prod_cpp_texts, upstream_ref=dead_wiring_upstream)
         if dead_wiring:
             dw_by_file: dict[str, list[dict]] = collections.defaultdict(list)
             for item in dead_wiring:
@@ -2513,6 +2530,7 @@ def main() -> int:
     ap.add_argument("--check-stale-allowlists", action="store_true", default=None, help="Enforce stale allowlist checks even outside REPO_ROOT")
     ap.add_argument("--diff", "--base", dest="diff_base", help="Per-PR mode: report findings only for files changed vs <base> (auto-enables dead-wiring check)")
     ap.add_argument("--check-dead-wiring", dest="dead_wiring_base", help="Diff-scoped anti-half-wiring gate vs <base-ref>: fail if newly added src/ helpers or fields have 0 production references in src/")
+    ap.add_argument("--dead-wiring-upstream", help="Commit of the upstream repository merged into HEAD: the dead-wiring check skips symbols unchanged since it")  # tela-rocm
     ap.add_argument(
         "--check-ctest-labels",
         action=argparse.BooleanOptionalAction,
@@ -2532,6 +2550,7 @@ def main() -> int:
             diff_base=args.diff_base,
             check_stale_allowlists=args.check_stale_allowlists,
             dead_wiring_base=args.dead_wiring_base,
+            dead_wiring_upstream=args.dead_wiring_upstream,
             enable_ctest_labels=args.check_ctest_labels,
         )
     except RuntimeError as exc:

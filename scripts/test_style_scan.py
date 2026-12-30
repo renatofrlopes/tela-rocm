@@ -674,6 +674,43 @@ def main() -> int:
             failures += 1
             print(f"  out={out_ex[:400]}")
 
+        # tela-rocm: --dead-wiring-upstream skips what an upstream merge brought in, and nothing else.
+        checks += 1
+        up_repo = base / "dead-wiring-upstream-repo"
+        up_core = up_repo / "native" / "src" / "core"
+        up_core.mkdir(parents=True, exist_ok=True)
+
+        def up_commit(texts: dict[str, str]) -> str:
+            for name, text in texts.items():
+                (up_core / name).write_text(text, encoding="utf-8")
+            subprocess.run(["git", "-C", str(up_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(up_repo), "commit", "-q", "-m", "c"], check=True)
+            return subprocess.check_output(["git", "-C", str(up_repo), "rev-parse", "HEAD"], text=True).strip()
+
+        subprocess.run(["git", "-C", str(up_repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(up_repo), "config", "user.email", "t@t.invalid"], check=True)
+        subprocess.run(["git", "-C", str(up_repo), "config", "user.name", "t"], check=True)
+        (up_repo / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/a.cpp src/core/b.cpp)\n", encoding="utf-8"
+        )
+        up_main = "namespace tela {\nint live() { return 1; }\n}\nint main() { return tela::live(); }\n"
+        up_dead = "int up_same(int x) {\n    return x + 1;\n}\nint up_edited(int x) {\n    int v = x;\n    return v + 2;\n}\n"
+        up_base_sha = up_commit({"a.cpp": up_main})
+        up_tip_sha = up_commit({"a.cpp": up_main, "b.cpp": "namespace tela {\n" + up_dead + "}\n"})
+        ours = "int our_helper(int x) { return x + 3; }\nint our_dead(int x) { return our_helper(x); }\n"
+        up_commit({"b.cpp": "namespace tela {\n" + ours + up_dead.replace("v + 2", "v + 4") + "}\n"})
+        up_got: list[tuple[int, set[str]]] = []
+        for i, extra in enumerate(((), ("--dead-wiring-upstream", up_tip_sha))):
+            up_json = base / f"dw-upstream-{i}.json"
+            rc_up, _ = run_gate(up_repo, ("--strict", "--check-dead-wiring", up_base_sha, *extra, "--json", "{json}"), up_json)
+            up_rep = json.loads(up_json.read_text(encoding="utf-8")) if up_json.is_file() else {}
+            up_got.append((rc_up, {item["name"] for item in up_rep.get("dead_wiring", [])}))
+        ours_and_edited = {"our_helper", "our_dead", "up_edited"}
+        ok_up = up_got == [(1, ours_and_edited | {"up_same"}), (1, ours_and_edited)]
+        print(f"{'PASS' if ok_up else 'FAIL'} dead-wiring-upstream: {[(rc, sorted(names)) for rc, names in up_got]}")
+        if not ok_up:
+            failures += 1
+
         # Wave 4B anti-slop ratchets: cuda_ifdef_in_shared_header, CANONICAL_SERVE_FILENAME_DENYLIST,
         # callback_bag_struct, host_split_filename (incl. ratcheted baseline allowlists).
         checks += 1
