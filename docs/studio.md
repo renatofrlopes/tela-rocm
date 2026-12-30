@@ -45,7 +45,8 @@ The agent routes (`/v1/*`, `/health`, `/free`) are unchanged.
 - **References** you drop on the page are uploaded once and copied to `TELA_OUTPUT_DIR/.studio/refs/<content-hash>.<ext>`. Dropping the same file again reuses the copy.
 - Studio renders are not in `/v1/videos` and not in agents' job lists. They share the engine with agent renders; see [Queue](#queue).
 - There is no automatic cleanup. Deleting the output folder removes everything.
-- An upload may be up to 2 GiB, past `--max-body-mb`, and streams to disk as it arrives. Every other route keeps the `--max-body-mb` limit for a body that states its `Content-Length`; a chunked body is capped at 2 GiB while the studio is on, which only loopback clients can reach.
+- A reference may be up to 2 GiB. The page sends it in pieces of up to 8 MiB, so the server never holds more than one piece in memory. An upload that stops halfway is removed when the studio stops, or by the next upload once it is 10 minutes old. The `--max-body-mb` limit still applies to the agent routes.
+- `GET /studio/output/<name>` serves an output and accepts byte ranges, so a browser can skip through a video without loading all of it.
 - Seed 0 picks a random seed, as it does for `/v1` requests.
 
 ## Queue

@@ -1,7 +1,8 @@
 // tela-rocm: the studio render queue and the turns it shares with agent renders.
 #include "common/test_support.h"
 #include "core/os.h"
-#include "render_spec.h"
+#include "serve/router.h"
+#include "spec/render_spec.h"
 #include "studio_hub.h"
 #include "studio_queue.h"
 #include "studio_store.h"
@@ -15,7 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
-#include <optional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -54,7 +55,6 @@ void eventually(const std::function<bool()>& ok, const std::string& what) {
 
 class Engine {  // a stand-in for tela_render: runs until it is let go or cancelled, and clears old cancels when it begins
  public:
-  std::mutex render_mu;
   std::atomic<bool> cancelled{false};
   std::atomic<int> cancels{0};
 
@@ -97,16 +97,46 @@ struct Rig {
   Hub hub;
   Store store;
   std::atomic<bool> is_failing{false};
-  std::function<void()> before_engine;  // runs with the lock held, before the engine begins: a weight reload
-  Queue queue{store, hub, {.render = [this](const cli::RenderSpec& spec, const std::function<void(int)>& on_progress) {
-                             const Turn turn(engine.render_mu, &hub, true);
-                             if (before_engine) before_engine();
-                             engine.run(spec.prompt, on_progress);
-                             if (is_failing.exchange(false)) throw std::runtime_error("out of memory");
-                             std::ofstream(spec.out, std::ios::binary) << "R";
-                           },
-                           .cancel = [this] { engine.cancel(); }}};
+  std::function<void()> before_engine;  // runs once the render has its turn, before the engine begins: a weight reload
+  serve::Clock clock;
+  serve::Metrics metrics;
+  serve::JobStore jobs;
+  serve::RenderRouter router;
+  Queue queue;
 
+  explicit Rig(const fs::path& out = {})
+      : store(out.empty() ? tmp.dir / "out" : out), jobs(clock, {}), router(clock, jobs, metrics, backend(), {.fair_turns = true}),
+        queue(store, hub, {.make_stop = [this] { return router.make_sync_cancel_token(); },
+                           .render = [this](const cli::RenderSpec& spec, const std::shared_ptr<serve::SyncCancelToken>& stop) {
+                             (void)router.run_sync_legacy({.spec = spec}, stop);
+                           }}) {
+    router.start();
+  }
+  ~Rig() {
+    queue.request_stop();
+    queue.join();
+    router.stop();
+  }
+
+  serve::RenderBackend backend() {
+    serve::RenderBackend b;
+    b.cancel_hook = [this] { engine.cancel(); };
+    b.render = [this](const cli::RenderSpec& spec, const serve::RenderContext& ctx) {
+      const Turn turn(&hub, spec.is_studio);
+      if (before_engine) before_engine();
+      engine.run(spec.prompt, ctx.on_progress);
+      if (is_failing.exchange(false)) throw std::runtime_error("out of memory");
+      if (!spec.out.empty()) std::ofstream(spec.out, std::ios::binary) << "R";
+      return cli::RenderResult{};
+    };
+    return b;
+  }
+  std::shared_ptr<serve::SyncCancelToken> agent_stop() { return router.make_sync_cancel_token(); }
+  std::string agent(const std::string& prompt, const std::shared_ptr<serve::SyncCancelToken>& stop) {  // an API render: its error
+    cli::RenderSpec spec;
+    spec.prompt = prompt;
+    return check::error_of([&] { (void)router.run_sync_legacy({.spec = spec}, stop); });
+  }
   std::string add(const std::string& prompt) { return queue.add(page(prompt))["id"].get<std::string>(); }
   std::string status(const std::string& id) const {
     const json list = queue.list();
@@ -120,8 +150,6 @@ struct Rig {
   void await_started(std::size_t n) const {
     eventually([&] { return engine.started().size() == n; }, std::to_string(n) + " renders to start");
   }
-  explicit Rig(const fs::path& out = {}) : store(out.empty() ? tmp.dir / "out" : out) {}
-
   std::size_t files() const {
     std::size_t n = 0;
     for (const auto& e : fs::directory_iterator(store.dir())) n += e.is_regular_file() ? 1 : 0;
@@ -142,7 +170,7 @@ void test_order_and_history() {
   r.await(c, "done");
   for (int i = 0; i < 50; ++i) {
     const std::string next = r.add("next");
-    require(r.hub.state(0, 0, 0)["phase"] != "done" && r.status(next) == "running", "add() never leaves the last render's done on show");
+    require(r.hub.state(0, 0)["phase"] != "done" && r.status(next) == "running", "add() never leaves the last render's done on show");
     r.engine.let_go();
     r.await(next, "done");
   }
@@ -217,29 +245,34 @@ void test_stop_before_the_engine_begins() {  // tela_render clears the cancel fl
 
 void test_stop_behind_an_agent() {
   Rig r;
-  std::optional<Turn> agent(std::in_place, r.engine.render_mu, &r.hub, false);
+  std::string agent_error;
+  std::thread agent([&] { agent_error = r.agent("agent", r.agent_stop()); });
+  r.await_started(1);
   const std::string a = r.add("a"), b = r.add("b");
-  eventually([&] { return r.hub.state(0, 0, 0)["phase"] == "waiting"; }, "the studio job to wait for the agent");
+  require(r.hub.state(0, 0)["phase"] == "waiting", "the studio job waits for the agent");
   require(r.queue.remove(a), "stop the job that waits for the agent");
   r.await(a, "cancelled");
   require(r.engine.cancels == 0, "the agent's render is not cancelled");
-  require(r.engine.started().empty(), "the stopped job never reaches the engine");
-  agent.reset();
-  r.engine.let_go();
+  require(r.engine.started().size() == 1, "the stopped job never reaches the engine");
+  r.engine.let_go(2);
+  agent.join();
   r.await(b, "done");
+  require(agent_error.empty(), "the agent's render finished: " + agent_error);
 }
 
 void test_agent_cancel_spares_the_studio() {
   Rig r;
   const std::string a = r.add("a");
   r.await_started(1);
-  r.hub.cancel_agent([&] { r.engine.cancel(); });
-  require(r.engine.cancels == 0, "an agent job cancelled while it waits does not stop the studio's render");
+  const auto stop = r.agent_stop();
+  std::string agent_error;
+  std::thread agent([&] { agent_error = r.agent("agent", stop); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));  // let it line up
+  stop->trigger_disconnect();
+  agent.join();
+  require(!agent_error.empty() && r.engine.cancels == 0, "an agent job cancelled while it waits does not stop the studio's render");
   r.engine.let_go();
   r.await(a, "done");
-  const Turn agent(r.engine.render_mu, &r.hub, false);
-  r.hub.cancel_agent([&] { r.engine.cancel(); });
-  require(r.engine.cancels == 1, "an agent's own render is cancelled");
 }
 
 void test_turns_alternate() {
@@ -248,25 +281,54 @@ void test_turns_alternate() {
   r.add("s2");
   const std::string last = r.add("s3");
   r.await_started(1);
-  std::atomic<int> asked{0};
   std::thread agent([&] {
-    for (int i = 1; i <= 3; ++i) {
-      ++asked;
-      const Turn turn(r.engine.render_mu, &r.hub, false);
-      r.engine.run("a" + std::to_string(i));
-    }
+    for (int i = 1; i <= 3; ++i) (void)r.agent("a" + std::to_string(i), r.agent_stop());
   });
-  eventually([&] { return asked == 1; }, "the agent to ask");
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // let it take its ticket
   for (std::size_t n = 2; n <= 6; ++n) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // let the side that just finished ask again
     r.engine.let_go();
     r.await_started(n);
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // let the side that just finished ask again
   }
   r.engine.let_go();
   agent.join();
   r.await(last, "done");
   require(r.engine.started() == std::vector<std::string>({"s1", "a1", "s2", "a2", "s3", "a3"}), "both sides take turns");
+}
+
+void test_video_jobs_take_turns() {  // the router's own worker asks again the moment it is done, and still gives way
+  Rig r;
+  const std::string last = (r.add("s1"), r.add("s2"));
+  r.await_started(1);
+  for (const char* id : {"v1", "v2"}) {
+    serve::JobSpec spec;
+    spec.id = id;
+    spec.render_spec.prompt = id;
+    spec.has_render_spec = true;
+    require(r.router.enqueue_video(std::move(spec)).has_value(), "a video job is queued");
+  }
+  for (std::size_t n = 2; n <= 4; ++n) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    r.engine.let_go();
+    r.await_started(n);
+  }
+  r.engine.let_go();
+  r.await(last, "done");
+  require(r.engine.started() == std::vector<std::string>({"s1", "v1", "s2", "v2"}), "video jobs and studio jobs take turns");
+}
+
+void test_deleted_video_job_leaves_no_gap() {  // its place in the line goes with it
+  Rig r;
+  r.add("s1");
+  r.await_started(1);
+  serve::JobSpec spec;
+  spec.id = "v1";
+  spec.has_render_spec = true;
+  require(r.router.enqueue_video(std::move(spec)).has_value(), "a video job is queued");
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));  // let the worker line up
+  const std::string last = r.add("s2");
+  require(r.jobs.erase("v1") == serve::DeleteResult::ok, "delete it before it starts");
+  r.engine.let_go(2);
+  r.await(last, "done");
 }
 
 void test_move() {
@@ -349,6 +411,8 @@ int main() {
     test_stop_behind_an_agent();
     test_agent_cancel_spares_the_studio();
     test_turns_alternate();
+    test_video_jobs_take_turns();
+    test_deleted_video_job_leaves_no_gap();
     test_move();
     test_restart();
     test_limits_and_shutdown();

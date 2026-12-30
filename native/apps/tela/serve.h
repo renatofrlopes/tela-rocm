@@ -54,11 +54,13 @@ struct ServeConfig {
   int idle_unload_seconds = 0;
   std::vector<std::string> engine_options;
   engine::VideoEncodeOptions video_encode{};
+  bool studio = false;        // tela-rocm: serve the studio page and its /studio/* routes
+  bool open_browser = false;  // tela-rocm: tela studio opens the page once the engine is loaded
 };
 
 bool has_header_crlf(std::string_view value) noexcept;
 std::pair<std::string, int> parse_listen_addr(std::string_view addr);
-ServeConfig parse_serve_args(const std::vector<std::string>& args);
+ServeConfig parse_serve_args(const std::vector<std::string>& args, bool is_studio_cmd = false);  // tela-rocm: is_studio_cmd for `tela studio`
 std::string help_text();
 void print_serve_help();
 std::unique_ptr<ScopedLogSink> install_serve_log_sink(std::string_view log_format);

@@ -145,6 +145,9 @@ The output on gfx1201 must stay the same. `attn/dense.cu` also uses the lane-bro
   - `-ffp-contract=on` for Spark's reblock files, so the fused and separate paths round the same way. `kernels_attn_reblock_large` failed without it. No slowdown was measured.
   - The gfx1201 bit lock of `kernels_linear_bf16` is now the one for hipBLASLt 1.5, which rounds about 0.05 % of the values differently from version 1.2 in HIP SDK 7.2. The error against FP64 is the same on both versions.
 - **Same seed, two results for 16 MP stills:** the memory plan depends on how much VRAM is free at the start. On the RX 9070 it lands on `qkv_chunk=4096` or `qkv_chunk=0`, and the two round differently, so the picture differs slightly. The `[tela:perf]` line shows which plan ran. Runs with the same plan are normally identical; the exception is the known issue below.
+- **Upstream v0.6.2 merge (December 2026):** 17 commits, through `3e5d1e7`. Upstream rewrote its HTTP server in `src/serve/` and dropped cpp-httplib, so tela studio now runs on the new server. The page, the saved queue and the history files are unchanged. On the RX 9070, a 73-frame H3 video and two 16 MP stills are bit-identical to `v0.6.1`-based `main` and take the same time. HIP changes for this merge:
+  - `hip.cmake` follows upstream's new CPU-only libraries. On Windows it links clang's runtime library to `tela_core_host`, which asks it for the CPU's features.
+  - The CPU tests expect a machine without a GPU, as upstream's test gate sets up. Run them with `HIP_VISIBLE_DEVICES=-1`, or `h3_video_vae_decode_budget` fails when other programs hold most of the VRAM.
 - **Upstream v0.6.1 merge (December 2026):** 21 commits past `1e3c35d`. The largest is the memory ledger (`core/admission.cpp`, `core/capacity.cpp`), which every GPU and host allocation now reserves from. On the RX 9070, H3 video, `--extend`, `tela decode` and SeedVR2 upscales are bit-identical to `v0.5.26-rocm.2`, with the same peak VRAM. HIP changes for this merge:
   - On Windows, the HIP `Arena` reserves its 64 MiB pieces from the ledger.
   - The heap maps 32 MiB blocks by default. Upstream's default is the driver's granularity, which is 2 MiB on CUDA and 64 KiB on HIP. Mapping an 11 GiB model in 64 KiB blocks took a 512x512, 56-frame render from 24 s to 98 s; with 32 MiB blocks it takes 25 s.
@@ -266,7 +269,14 @@ The license (BUSL-1.1) covers modified copies too. Every changed upstream file i
 - `native/src/lora/branch.cu`: the HIP build never picks the LoRA branch's `mma.sync` paths (`lora_down_multi_kernel`, `lora_up_epilogue_kernel`, `kron_w1_tc_kernel`), which run emulated on RDNA; it runs the BLAS GEMMs and the scalar Kronecker kernels, as before the December 2026 merge. With the Pika rank-128 branch this takes the `crush` Spark DiT from `143.7 s` to `121.8 s`.
 - `native/src/core/os/proc.cpp`: the driver library is `amdhip64_7.dll` (`libamdhip64.so`), so the VRAM probe finds a driver.
 - Engine ABI (`tela_caps`, `tela_vram_held`), for tela studio: `native/include/tela/engine.h`, `native/src/engine/c_api.cpp`, `engine.cpp`, `engine_internal.h` and `pipeline.h` (`Pipeline::held_bytes`), `native/src/models/h3/pipeline.cpp`, `stages.h` and `codecs.cpp` (which reads the text encoder's size from upstream's `text_encoder::vram_bytes`).
-- tela studio on the HTTP server: `native/apps/tela/cli.h` and `main.cpp` (`tela studio`, `--studio`), `serve.h` (`ServeConfig::studio`, the `RenderBackend` hub, store, caps and held bytes), `render_spec.h` (`is_studio`), `serve/internal.h`, `serve/routes.cpp` (the `/studio` routes and the streamed `/studio/upload`) and `serve/http.cpp` (the hub's render turn, progress and held-bytes snapshot). The studio itself is new code: `apps/tela/serve/studio.cpp`, `studio_serve.h`, `studio_hub.*`, `studio_store.*`, `apps/tela/studio/` and `tests/cpu/studio_*.cpp`.
+- `native/src/engine/pipeline_types.h`: `StreamHandle` names HIP's stream type.
+- tela studio on the HTTP server, in both the CUDA and the HIP build:
+  - `native/src/serve/http.h` and `http.cpp`: `HttpMount`, which lets the studio answer its own routes on upstream's server. It is null under plain `tela serve`.
+  - `native/src/serve/router.h` and `router.cpp`: with the studio on, renders get the GPU in the order they asked.
+  - `native/src/spec/render_spec.h`: `is_studio`.
+  - `native/apps/tela/cli.h`, `main.cpp`, `serve.h` and `serve.cpp`: `tela studio`, `--studio`, and the studio's start and stop.
+  - `native/apps/tela/serve_cuda.h` and `serve_cuda.cpp`: the render's progress, memory and turn, passed to the studio.
+  - The studio itself is new code: `apps/tela/studio.cpp`, `studio_serve.h`, `studio_hub.*`, `studio_queue.*`, `studio_store.*`, `apps/tela/studio/` and `tests/cpu/serve/studio_*.cpp`.
 - `.github/workflows/release.yml`: runs only in `sfumato-ai/tela`, because it attaches CUDA archives to every `v*` tag's release.
 - `.github/workflows/cla.yml`: the CLA check runs only in `sfumato-ai/tela`, because the CLA is Sfumato AI's; in this fork it is skipped.
 - `skills/tela/SKILL.md`: the AMD build section. `README.md`: the fork note. `.gitignore`: local model, output and cache roots.

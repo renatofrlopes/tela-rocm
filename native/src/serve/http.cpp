@@ -67,6 +67,7 @@ RenderRouterConfig make_router_config(const ServerOptions& cfg) {
     rc.idle_unload_ms = cfg.idle_unload_ms;
     rc.drain_timeout_s = cfg.drain_timeout_s;
     rc.virtual_clock = cfg.virtual_clock;
+    rc.fair_turns = cfg.mount != nullptr;  // tela-rocm
     return rc;
 }
 
@@ -255,6 +256,7 @@ void Server::set_ready(bool ready) noexcept {
 void Server::set_default_model(std::string model) { router_.set_default_model(std::move(model)); }
 
 bool Server::start_drain() noexcept {
+    if (config_.mount) config_.mount->on_drain();  // tela-rocm
     const bool ok = gate_.start_drain();
     metrics_.set_draining(true);
     (void)router_.start_drain();
@@ -324,6 +326,7 @@ bool Server::is_fast(const HttpRequest& req) const noexcept {
 }
 
 std::size_t Server::max_body_bytes(const HttpRequest& head) const noexcept {
+    if (config_.mount && config_.mount->owns(head.path)) return config_.mount->max_body_bytes(head.path);  // tela-rocm
     const std::size_t upload_cap = std::max<std::size_t>(1, config_.max_body_mb) << 20;
     return route_max_body_bytes(match_route(head.method, head.path).id, upload_cap);
 }
@@ -403,6 +406,7 @@ HttpResponse Server::on_fast(const HttpRequest& req) {
 
 void Server::on_async(HttpRequest req, AsyncResponseHandle handle) {
     const fetch::ScopedOffline no_remote_fetch;
+    if (config_.mount && config_.mount->owns(req.path)) return config_.mount->on_request(req, handle);  // tela-rocm
     const auto t0 = clock_.steady_now();
     const RouteMatch route = match_route(req.method, req.path);
 

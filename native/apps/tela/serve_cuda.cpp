@@ -1,4 +1,5 @@
 #include "serve_cuda.h"
+#include "studio_serve.h"  // tela-rocm
 
 #include "core/capacity.h"
 #include "core/check.h"
@@ -496,6 +497,7 @@ int ProgressRelay::map_event(const tela_progress_event& ev,
 void ProgressRelay::on_event(const tela_progress_event* ev) {
   if (!ev) return;
   if (cancel != nullptr && cancel->check_cancelled(run_epoch)) return;
+  if (hub != nullptr) hub->follow(engine, *ev);  // tela-rocm
   if (preview_capture != nullptr) {
     try {
       preview_capture->on_event(*ev);
@@ -540,7 +542,8 @@ serve::DecodedRefs<LoadedRefs> load_request_refs(
   return media;
 }
 
-CudaServeRuntime::CudaServeRuntime(const ServeConfig& cfg) : cfg_(cfg) {
+CudaServeRuntime::CudaServeRuntime(const ServeConfig& cfg, Studio* studio)  // tela-rocm: studio
+    : cfg_(cfg), studio_(studio), hub_(studio ? &studio->hub() : nullptr) {
   partition_startup_options(cfg_.engine_options, policy_);
   if (!has_option_key(policy_.global_options, "preview")) {
     policy_.global_options.emplace_back("preview=off");
@@ -677,6 +680,12 @@ void CudaServeRuntime::load_startup_weights(serve::Server& server,
     startup_spec_ = sp;
   }
   if (!loaded_name.empty()) server.set_default_model(loaded_name);
+  if (studio_) {  // tela-rocm: before set_ready, so the page never reads an empty list
+    nlohmann::json caps = gpu_caps(eng, gpu_name_, cfg_.device, query_vram_info(cfg_.device).total_mb);
+    caps["active_checkpoint"] = loaded_name;
+    studio_->set_caps(std::move(caps));
+    hub_->refresh_held(eng);
+  }
   server.set_ready(true);
 
   const std::string preset = engine::resolved_preset_label(eng);
@@ -691,6 +700,7 @@ void CudaServeRuntime::load_startup_weights(serve::Server& server,
 
 RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
                                               const serve::RenderContext& ctx) {
+  const studio::Turn turn(hub_, job.is_studio);  // tela-rocm
   const fetch::ScopedOffline no_remote_fetch;
   const auto t0 = std::chrono::steady_clock::now();
   if (output_needs_ffmpeg(parse::path_from_utf8(job.out))) {
@@ -784,6 +794,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
   bool streamed_output = false;
   {
     std::lock_guard rlk(render_mu_);
+    const studio::HeldRefresh after_render(hub_, eng_);  // tela-rocm
     if (ctx.check_cancelled()) throw std::runtime_error("cancelled");
 
     if (eng_ == nullptr) {
@@ -792,6 +803,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
       std::vector<const char*> ptrs;
       ptrs.reserve(open_opts.size());
       for (const std::string& o : open_opts) ptrs.push_back(o.c_str());
+      const studio::ReloadGuard reload(hub_);  // tela-rocm
       tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));
       if (!eng) throw std::runtime_error(tela_error(nullptr));
       {
@@ -806,6 +818,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
       std::vector<const char*> ptrs;
       ptrs.reserve(reset_opts.size());
       for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
+      const studio::ReloadGuard reload(hub_);  // tela-rocm
       if (tela_set(eng_, ptrs.data(), int(ptrs.size()))) {
         last_options_.clear();
         throw std::runtime_error(tela_error(eng_));
@@ -876,7 +889,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
           std::make_unique<ServePreviewCapture>(ctx.on_preview, k_serve_preview_max_edge, cfg_.device);
     }
     ProgressRelay rctx{ctx.on_progress ? &ctx.on_progress : nullptr, eng_, 0, preview_capture.get(),
-                       ctx.cancel, ctx.run_epoch};
+                       ctx.cancel, ctx.run_epoch, hub_};  // tela-rocm: hub_
     if (ctx.on_progress || preview_capture || ctx.cancel != nullptr) {
       tela_set_progress(eng_, &ProgressRelay::callback, &rctx);
     }
@@ -895,6 +908,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
     } else {
       if (tela_render(eng_, &inputs, &out)) throw std::runtime_error(tela_error(eng_));
     }
+    if (hub_) hub_->peak(out.peak_bytes);  // tela-rocm
     tela_output_spec ospec{};
     tela_get_output_spec(eng_, &ospec);
     if (ospec.fps > 0.f) fps = double(ospec.fps);
@@ -975,6 +989,7 @@ serve::RenderBackend CudaServeRuntime::make_backend() {
   };
   backend.free_vram = [this]() -> serve::VramInfo {
     std::lock_guard rlk(render_mu_);
+    const studio::HeldRefresh after_free(hub_, eng_);  // tela-rocm
     if (eng_ == nullptr) {
       vram_resident_.store(false, std::memory_order_release);
       return query_vram_info(cfg_.device);

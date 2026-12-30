@@ -360,6 +360,32 @@ std::shared_ptr<SyncCancelToken> RenderRouter::make_sync_cancel_token() {
     return token;
 }
 
+std::uint64_t RenderRouter::take_turn_locked() {  // tela-rocm: so the video worker cannot pass a waiting studio render
+    if (!config_.fair_turns) return 0;
+    turns_.push_back(next_turn_);
+    return next_turn_++;
+}
+
+bool RenderRouter::is_turn_locked(std::uint64_t turn) const noexcept {
+    return turn == 0 || (!turns_.empty() && turns_.front() == turn);
+}
+
+void RenderRouter::drop_turn_locked(std::uint64_t& turn) noexcept {
+    if (turn == 0) return;
+    std::erase(turns_, turn);
+    turn = 0;
+    router_cv_.notify_all();
+}
+
+bool RenderRouter::is_video_due_locked() {
+    if (draining_ || jobs_.stats().queued == 0) {
+        drop_turn_locked(worker_turn_);
+        return false;
+    }
+    if (worker_turn_ == 0) worker_turn_ = take_turn_locked();
+    return is_turn_locked(worker_turn_);
+}
+
 template <class Fn>
 auto RenderRouter::run_sync_render(const std::shared_ptr<SyncCancelToken>& token, Fn&& render_fn) {
     const fetch::ScopedOffline no_remote_fetch;
@@ -371,10 +397,12 @@ auto RenderRouter::run_sync_render(const std::shared_ptr<SyncCancelToken>& token
     ModelPhase prev_phase = ModelPhase::unloaded;
     {
         std::unique_lock lk(router_mu_);
+        std::uint64_t turn = take_turn_locked();  // tela-rocm
         router_cv_.wait(lk, [&] {
             return stop_requested_ || draining_ || (token && token->is_cancelled()) ||
-                   (!gpu_busy_ && !free_in_progress_);
+                   (!gpu_busy_ && !free_in_progress_ && is_turn_locked(turn));  // tela-rocm: its turn
         });
+        drop_turn_locked(turn);  // tela-rocm
         if (stop_requested_ || draining_) {
             throw ServeError(503, "server is shutting down", std::nullopt, "service_unavailable");
         }
@@ -482,8 +510,9 @@ void RenderRouter::worker_loop() {
             const std::uint64_t seen_tick = clock_tick_;
             const auto has_work = [&] {
                 if (stop_requested_) return true;
+                const bool is_video_due = is_video_due_locked();  // tela-rocm: lines up even while the GPU is busy
                 if (gpu_busy_ || free_in_progress_) return false;
-                if (!draining_ && jobs_.stats().queued > 0) return true;
+                if (is_video_due) return true;
                 if (is_idle_unload_due_locked()) return true;
                 return false;
             };
@@ -512,7 +541,8 @@ void RenderRouter::worker_loop() {
             if (stop_requested_) return;
             if (gpu_busy_ || free_in_progress_) continue;
 
-            if (!draining_ && jobs_.stats().queued > 0) {
+            if (is_video_due_locked()) {  // tela-rocm
+                drop_turn_locked(worker_turn_);  // tela-rocm
                 gpu_busy_ = true;
                 try_claim_next = true;
             } else if (is_idle_unload_due_locked()) {

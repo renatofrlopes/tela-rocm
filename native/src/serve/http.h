@@ -25,6 +25,14 @@
 
 namespace tela::serve {
 
+struct HttpMount {  // tela-rocm: routes served beside the API, on the request threads (tela studio)
+    virtual ~HttpMount() = default;
+    virtual bool owns(std::string_view path) const noexcept = 0;
+    virtual std::size_t max_body_bytes(std::string_view path) const noexcept = 0;
+    virtual void on_request(const HttpRequest& req, const AsyncResponseHandle& handle) = 0;
+    virtual void on_drain() noexcept = 0;  // the server starts to shut down
+};
+
 struct ServerOptions {
     std::string host = "127.0.0.1";
     int port = 0;
@@ -52,6 +60,7 @@ struct ServerOptions {
     int io_threads = 0;
     std::int64_t drain_timeout_s = 30;
     bool virtual_clock = false;
+    HttpMount* mount = nullptr;  // tela-rocm: outlives the server; also turns on fair turns
 };
 
 struct ResolvedThreadCounts {

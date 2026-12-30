@@ -8,7 +8,9 @@
 #include "core/scope_guard.h"
 #include "serve/auth.h"
 #include "serve/http.h"
+#include "output_name.h"   // tela-rocm
 #include "serve_cuda.h"
+#include "studio_serve.h"  // tela-rocm
 #include "tela/engine.h"
 
 #include <nlohmann/json.hpp>
@@ -96,6 +98,9 @@ std::string help_text() {
       "  --max-body-mb <MB>            Maximum HTTP request body size in MiB (default: 256)\n"
       "  --max-queue <N>               Maximum queued/retained video jobs (default: 64)\n"
       "\n"
+      "Studio:\n"  // tela-rocm
+      "  --studio [on|off]             Serve the studio page at /studio (loopback only)\n"
+      "\n"
       "Storage & Jobs:\n"
       "  --work-dir <dir>              Working directory for uploads/artifacts (env: TELA_WORK_DIR)\n"
       "  --job-ttl-s <S>               Completed job retention TTL in seconds (alias: --job-ttl, default: 3600)\n"
@@ -143,8 +148,9 @@ std::unique_ptr<ScopedLogSink> install_serve_log_sink(std::string_view log_forma
       });
 }
 
-ServeConfig parse_serve_args(const std::vector<std::string>& args) {
+ServeConfig parse_serve_args(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-rocm: is_studio_cmd
   ServeConfig cfg;
+  bool has_studio = is_studio_cmd;  // tela-rocm
   cfg.cors_origin = os::env_var("TELA_CORS_ORIGIN");
   if (const std::string wd = os::env_var("TELA_WORK_DIR"); !wd.empty()) {
     cfg.work_dir = parse::path_from_utf8(wd);
@@ -226,6 +232,8 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
     } else if (key == "no-preload-codecs") {
       if (eq) usage("--no-preload-codecs does not take a value");
       cfg.engine_options.emplace_back("preload-codecs=off");
+    } else if (key == "studio") {  // tela-rocm
+      has_studio = eq ? parse::toggle(key, *eq) : true;
     } else if (key == "offline") {
       fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     } else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, video_flags)) {
@@ -235,6 +243,7 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
   cfg.api_key = serve::auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file,
                                          os::env_var("TELA_API_KEY"));
   resolve_video_encode(cfg.video_encode, video_flags);
+  if (has_studio) enable_studio(cfg, is_studio_cmd);  // tela-rocm: after the loop, so --listen order does not matter
   return cfg;
 }
 
@@ -279,7 +288,8 @@ int serve(const ServeConfig& cfg) {
   const auto log_sink = install_serve_log_sink(cfg.log_format);
   seppia::os::SignalWaiter signals;
 
-  CudaServeRuntime runtime(cfg);
+  const std::unique_ptr<Studio> studio = cfg.studio ? std::make_unique<Studio>(output_name::default_dir()) : nullptr;  // tela-rocm
+  CudaServeRuntime runtime(cfg, studio.get());  // tela-rocm: studio
   serve::ServerOptions opts;
   opts.host = cfg.host;
   opts.port = cfg.port;
@@ -303,8 +313,11 @@ int serve(const ServeConfig& cfg) {
   opts.io_threads = cfg.io_threads;
   opts.drain_timeout_s = cfg.drain_timeout_s;
 
+  opts.mount = studio.get();  // tela-rocm
+
   const serve::ResolvedThreadCounts tc = serve::resolve_thread_counts(opts);
   serve::Server server(runtime.make_backend(), std::move(opts));
+  if (studio) studio->start(server);  // tela-rocm: restores the saved queue
   server.start();
 
   const std::string host_port = seppia::os::format_http_host_port(server.host(), server.port());
@@ -329,10 +342,18 @@ int serve(const ServeConfig& cfg) {
     log("serve", "API key required on /v1/* routes");
   }
 
-  const ScopeGuard close_engine{[&] { runtime.close_engine(); }};
+  const ScopeGuard close_engine{[&] {
+    if (studio) studio->stop();  // tela-rocm: waits for its render
+    runtime.close_engine();
+  }};
   std::function<void()> loader_fn;
   if (!cfg.start_free) {
-    loader_fn = [&] { runtime.load_startup_weights(server, start_tp); };
+    loader_fn = [&] {
+      runtime.load_startup_weights(server, start_tp);
+      if (cfg.open_browser) open_browser(server.host(), server.port());  // tela-rocm: the engine is loaded
+    };
+  } else if (cfg.open_browser) {
+    open_browser(server.host(), server.port());  // tela-rocm: start-free loads weights on the first render
   }
   run_with_loader(server, signals, std::move(loader_fn), cfg.drain_timeout_s);
   log("serve", std::format("shutdown complete (renders={})",
@@ -342,12 +363,12 @@ int serve(const ServeConfig& cfg) {
 
 namespace http {
 
-int run(const std::vector<std::string>& args) {
+int run(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-rocm: is_studio_cmd for `tela studio`
   if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
     print_serve_help();
     return 0;
   }
-  return serve(parse_serve_args(args));
+  return serve(parse_serve_args(args, is_studio_cmd));
 }
 
 }  // namespace http

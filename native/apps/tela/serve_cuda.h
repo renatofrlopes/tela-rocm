@@ -8,6 +8,7 @@
 #include "serve.h"
 #include "serve/http.h"
 #include "serve/router.h"
+#include "studio_hub.h"  // tela-rocm
 
 #include <array>
 #include <atomic>
@@ -108,6 +109,7 @@ struct ProgressRelay {
   ServePreviewCapture* preview_capture = nullptr;
   serve::CancelState* cancel = nullptr;
   std::uint64_t run_epoch = 0;
+  studio::Hub* hub = nullptr;  // tela-rocm: null unless tela studio is on
 
   int map_event(const tela_progress_event& ev, const engine::ProgressBand& band) const noexcept;
   void on_event(const tela_progress_event* ev);
@@ -118,9 +120,11 @@ serve::DecodedRefs<LoadedRefs> load_request_refs(
     const RefBundle& refs, int frames, double clip_target_fps,
     std::span<const engine::ClipScale> guide_scales = {});
 
+class Studio;  // tela-rocm
+
 class CudaServeRuntime {
  public:
-  explicit CudaServeRuntime(const ServeConfig& cfg);
+  explicit CudaServeRuntime(const ServeConfig& cfg, Studio* studio = nullptr);  // tela-rocm: studio
   ~CudaServeRuntime() noexcept;
   CudaServeRuntime(const CudaServeRuntime&) = delete;
   CudaServeRuntime& operator=(const CudaServeRuntime&) = delete;
@@ -150,6 +154,8 @@ class CudaServeRuntime {
   tela_engine* eng_ = nullptr;
   std::vector<std::string> last_options_;
   std::atomic<bool> vram_resident_{false};
+  Studio* studio_;            // tela-rocm: null unless tela studio is on
+  studio::Hub* hub_;          // tela-rocm: the studio's, or null
 };
 
 }  // namespace tela::cli

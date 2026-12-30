@@ -1,11 +1,11 @@
 #include "studio_queue.h"
 
-#include "serve.h"
-
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
+#include <system_error>
 #include <utility>
 
 namespace tela::cli::studio {
@@ -103,7 +103,7 @@ bool Queue::remove(std::string_view id) {
   const auto is_it = [&](const Job& j) { return j.id == id; };
   if (running_ && running_->id == id) {
     running_->status = Status::stopping;
-    hub_.stop_studio(backend_.cancel);
+    running_->stop->trigger_disconnect();
   } else if (const auto w = std::find_if(waiting_.begin(), waiting_.end(), is_it); w != waiting_.end()) {
     waiting_.erase(w);
   } else {
@@ -157,7 +157,7 @@ void Queue::request_stop() noexcept {
   if (running_ && running_->status == Status::running) {
     is_interrupted_ = true;
     running_->status = Status::stopping;
-    hub_.stop_studio(backend_.cancel);
+    running_->stop->trigger_disconnect();
   }
   changed();
   wake_.notify_all();
@@ -169,7 +169,7 @@ void Queue::join() noexcept {
 
 std::optional<std::string> Queue::render(Job& job) {
   try {
-    backend_.render(job.spec, [this](int) { hub_.repeat_stop(backend_.cancel); });  // the engine clears an early cancel
+    backend_.render(job.spec, job.stop);
     store_.write_sidecar(job.reserved.path(), job.state, hub_.studio_seconds());
     job.reserved.commit();
     return std::nullopt;
@@ -199,6 +199,7 @@ void Queue::start_next() {
   running_ = std::move(waiting_.front());
   waiting_.pop_front();
   running_->status = Status::running;
+  running_->stop = backend_.make_stop();
   hub_.begin(running_->output);
   wake_.notify_one();
 }
@@ -216,6 +217,10 @@ void Queue::work() {
 
     const bool is_cancelled = error && job.status == Status::stopping;
     const std::string out = job.reserved.path().string();
+    if (error) {  // a render that failed or stopped while it wrote its file: back to the empty reservation
+      std::error_code ec;
+      std::filesystem::resize_file(job.reserved.path(), 0, ec);
+    }
     job.status = !error ? Status::done : is_cancelled ? Status::cancelled : Status::failed;
     if (error && !is_cancelled) job.error = *error;
     if (is_cancelled && is_interrupted_) {  // the next session offers it again

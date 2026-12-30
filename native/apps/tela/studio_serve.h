@@ -1,23 +1,32 @@
 #pragma once
 
-// tela-rocm: what `tela serve --studio` adds to the HTTP server: the loopback fence, the held-bytes snapshot that
-// /studio/state reads, the capability list and the browser launch. The routes live in serve/studio.cpp.
+// tela-rocm: tela studio on the HTTP server: the /studio routes, the loopback fence, uploads in pieces and the page's
+// view of the engine.
 
-#include "tela/engine.h"
 #include "serve.h"
+#include "serve/http.h"
+#include "studio_hub.h"
+#include "studio_queue.h"
+#include "studio_store.h"
+#include "tela/engine.h"
 
 #include <nlohmann/json.hpp>
 
-#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace tela::cli {
 
-inline constexpr std::uint64_t k_studio_max_upload = std::uint64_t(2) << 30;  // the one body past --max-body-mb
+inline constexpr std::uint64_t k_studio_max_upload = std::uint64_t(2) << 30;
+inline constexpr std::size_t k_studio_upload_piece = std::size_t(8) << 20;  // the server holds a whole body in memory
 
 inline bool is_loopback(std::string_view host) {  // the studio has no auth, so it binds only here
   if (host.size() >= 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
@@ -65,18 +74,51 @@ inline std::string studio_url(std::string_view host, int port) {  // 127.0.0.1 f
   return "http://" + name + ":" + std::to_string(port) + "/studio";
 }
 
-class HeldSnapshot {  // /studio/state reads this, never the engine, so a reload cannot race it
+class Studio final : public serve::HttpMount {  // must outlive the server it is mounted on
  public:
-  void refresh(const tela_engine* engine) noexcept {  // call only while holding render_mu
-    bytes_.store(engine ? tela_vram_held(engine) : 0, std::memory_order_relaxed);
-  }
-  std::size_t bytes() const noexcept { return bytes_.load(std::memory_order_relaxed); }
+  explicit Studio(const std::filesystem::path& output_dir,
+                  std::chrono::milliseconds watch_window = std::chrono::seconds(5));
+  ~Studio() override;
+  Studio(const Studio&) = delete;
+  Studio& operator=(const Studio&) = delete;
+
+  studio::Hub& hub() noexcept { return hub_; }
+
+  void start(serve::Server& server);        // before server.start(): restores the saved queue
+  void set_caps(nlohmann::json caps);       // the GET /studio/caps body, once the engine is loaded
+  void stop() noexcept;                     // on_drain(), then waits for that render; before the engine closes
+
+  bool owns(std::string_view path) const noexcept override;
+  std::size_t max_body_bytes(std::string_view path) const noexcept override;
+  void on_request(const serve::HttpRequest& req, const serve::AsyncResponseHandle& handle) override;
+  void on_drain() noexcept override;  // no further studio render starts; the running one stops and is saved, not drained
 
  private:
-  std::atomic<std::size_t> bytes_{0};
+  struct Incoming {
+    std::unique_ptr<studio::Upload> upload;
+    std::chrono::steady_clock::time_point touched;
+  };
+
+  serve::HttpResponse get(const serve::HttpRequest& req);
+  serve::HttpResponse post(const serve::HttpRequest& req);
+  serve::HttpResponse remove(const serve::HttpRequest& req);
+  serve::HttpResponse render(const serve::HttpRequest& req);
+  serve::HttpResponse upload(const serve::HttpRequest& req);
+  void send_output(const serve::HttpRequest& req, const serve::AsyncResponseHandle& handle);
+  Incoming take_upload(const serve::HttpRequest& req);  // a new one, or the one X-Upload-Token names
+  void require_ready() const;
+
+  studio::Hub hub_;
+  studio::Store store_;
+  serve::TaskPool io_;  // reads the outputs that /studio/output sends
+  serve::Server* server_ = nullptr;
+  std::unique_ptr<studio::Queue> queue_;
+
+  std::mutex mu_;  // caps_ and uploads_
+  nlohmann::json caps_ = nlohmann::json::object();
+  std::unordered_map<std::string, Incoming> uploads_;
 };
 
-// GET /studio/caps body
 nlohmann::json gpu_caps(const tela_engine* engine, const std::string& gpu, int device, std::uint64_t total_mb);
 void open_browser(const std::string& host, int port);  // failure is a warning: the logged URL serves a headless user
 

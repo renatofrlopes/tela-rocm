@@ -736,12 +736,17 @@ if(UNIX AND NOT APPLE)
   set_target_properties(tela_w4a4 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
+# tela-rocm: studio*.cpp are tela studio: its /studio/* routes, hub, queue and store.
 add_library(tela_cli_support STATIC
   apps/tela/decode.cpp
   apps/tela/pull.cpp
   apps/tela/serve.cpp
   apps/tela/serve_cuda.cpp
   apps/tela/preview.cpp
+  apps/tela/studio.cpp
+  apps/tela/studio_hub.cpp
+  apps/tela/studio_queue.cpp
+  apps/tela/studio_store.cpp
 )
 target_include_directories(tela_cli_support PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/apps/tela)
 target_include_directories(tela_cli_support SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
@@ -759,6 +764,18 @@ target_link_libraries(tela-cli PRIVATE tela_cli_support)
 if(MSVC)
   target_sources(tela-cli PRIVATE apps/tela/tela.manifest)
 endif()
+
+# tela-rocm: the studio page, embedded in tela as byte arrays (generated/studio_assets.h).
+set(_studio_assets ${PROJECT_SOURCE_DIR}/apps/tela/studio/index.html ${PROJECT_SOURCE_DIR}/apps/tela/studio/studio.css
+                   ${PROJECT_SOURCE_DIR}/apps/tela/studio/studio.js)
+set(_studio_header ${CMAKE_BINARY_DIR}/generated/studio_assets.h)
+add_custom_command(OUTPUT ${_studio_header}
+  COMMAND ${CMAKE_COMMAND} -DOUT=${_studio_header} "-DASSETS=${_studio_assets}" -P ${PROJECT_SOURCE_DIR}/cmake/embed_assets.cmake
+  DEPENDS ${_studio_assets} ${PROJECT_SOURCE_DIR}/cmake/embed_assets.cmake
+  COMMENT "Embedding the studio page" VERBATIM)
+add_custom_target(studio_assets DEPENDS ${_studio_header})
+set_source_files_properties(apps/tela/studio.cpp PROPERTIES
+  OBJECT_DEPENDS ${_studio_header} INCLUDE_DIRECTORIES ${CMAKE_BINARY_DIR}/generated)
 
 add_executable(tela-validate apps/validate/main.cpp)
 set(_tela_apps tela-cli tela-validate)
@@ -1004,6 +1021,11 @@ if(TELA_TESTS)
   tela_add_test(cpu serve_auth tests/cpu/serve/serve_auth.cpp tela_cli_support)
   add_dependencies(test_serve_auth tela-cli)
   tela_add_test(cpu engine_switch_cpu tests/cpu/engine/engine_switch_cpu.cpp tela_engine_util)
+  # tela-rocm: tela studio's hub, queue, store and routes live in tela_cli_support.
+  tela_add_test(cpu studio_hub tests/cpu/serve/studio_hub.cpp tela_cli_support)
+  tela_add_test(cpu studio_queue tests/cpu/serve/studio_queue.cpp tela_cli_support)
+  tela_add_test(cpu studio_store tests/cpu/serve/studio_store.cpp tela_cli_support)
+  tela_add_test(cpu studio_serve tests/cpu/serve/studio_serve.cpp tela_cli_support)
   tela_add_test(cpu gpu_pick tests/cpu/gpu/gpu_pick.cpp tela_gpu tela_engine)
   tela_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels/kernels_linear_int4_hsvd.cpp tela_kernels)
   tela_add_test(cpu kernels_nvfp4_format tests/cpu/kernels/kernels_nvfp4_format.cpp tela_kernels tela_engine)
@@ -1161,6 +1183,10 @@ if(TELA_TESTS)
     serve_routes_model_and_virtual_clock
     stack_headroom
     streaming_video_io
+    studio_hub
+    studio_queue
+    studio_serve
+    studio_store
     upscaler_cli_and_policy
     PROPERTIES LABELS "cpu;mt"
   )

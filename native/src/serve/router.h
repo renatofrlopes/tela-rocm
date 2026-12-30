@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>  // tela-rocm
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -358,6 +359,7 @@ struct RenderRouterConfig {
     std::int64_t claim_lease_ttl_s = 3600;
     std::int64_t drain_timeout_s = 30;
     bool virtual_clock = false;
+    bool fair_turns = false;  // tela-rocm: with tela studio, renders get the GPU in the order they asked
 };
 
 class RenderRouter {
@@ -421,6 +423,10 @@ class RenderRouter {
     void worker_loop();
     void run_claimed_video(ClaimedJob claimed);
     bool execute_idle_unload();
+    std::uint64_t take_turn_locked();                       // tela-rocm: 0 unless fair_turns
+    bool is_turn_locked(std::uint64_t turn) const noexcept;  // tela-rocm
+    void drop_turn_locked(std::uint64_t& turn) noexcept;     // tela-rocm
+    bool is_video_due_locked();  // tela-rocm: a queued video job, and with fair_turns its turn
 
     Clock& clock_;
     JobStore& jobs_;
@@ -438,6 +444,9 @@ class RenderRouter {
     bool stop_requested_ = false;
     bool worker_started_ = false;
     std::uint64_t render_epoch_ = 0;
+    std::deque<std::uint64_t> turns_;  // tela-rocm: the renders waiting for the GPU, in order
+    std::uint64_t next_turn_ = 1;      // tela-rocm
+    std::uint64_t worker_turn_ = 0;    // tela-rocm: the video worker's place in turns_
     std::uint64_t clock_tick_ = 0;
     Clock::SteadyPoint last_idle_tp_{};
     std::string default_model_;

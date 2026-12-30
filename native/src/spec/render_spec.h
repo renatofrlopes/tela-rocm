@@ -59,6 +59,7 @@ struct RenderSpec {
   engine::VideoEncodeOptions video_encode{};
   VideoEncodeFlags video_flags{};
   int output_compression = -1;
+  bool is_studio = false;  // tela-rocm: a studio page render, so the render lock can report whose turn it is
 };
 
 struct RenderResult {

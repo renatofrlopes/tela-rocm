@@ -3,14 +3,17 @@
 // tela-rocm: studio store
 
 #include "output_name.h"
-#include "serve.h"
+#include "core/os.h"
+#include "core/sha256.h"
+#include "spec/render_spec.h"
 
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
-#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -18,15 +21,33 @@
 
 namespace tela::cli::studio {
 
+class Upload {  // one reference arriving in pieces: hashed as it comes, removed unless Store::finish_ref keeps it
+ public:
+  ~Upload();
+  Upload(const Upload&) = delete;
+  Upload& operator=(const Upload&) = delete;
+
+  void append(std::string_view bytes);  // BadRequest past the declared size
+  std::uint64_t received() const noexcept { return received_; }
+  bool is_complete() const noexcept { return received_ == size_; }
+
+ private:
+  friend class Store;
+  Upload(std::filesystem::path name, std::string ext, std::filesystem::path part, std::uint64_t size);
+
+  std::filesystem::path name_, part_;
+  std::string ext_;
+  std::uint64_t size_, received_ = 0;
+  Sha256 hash_;
+  std::FILE* file_;
+};
+
 class Store {  // uploaded refs (deduplicated by content hash), render sidecars and the history built from them
  public:
   explicit Store(std::filesystem::path output_dir);
 
-  using Sink = std::function<bool(const char*, std::size_t)>;  // false stops the feed
-  using Feed = std::function<bool(const Sink&)>;  // pushes the body into the sink, as httplib's ContentReader does
-
-  std::pair<std::string, std::string> put_ref(  // streams `size` bytes into refs/<sha256-16hex>.<ext>
-      std::string_view filename, std::uint64_t size, const Feed& feed);  // {id, kind}, kind: picture|video|audio
+  std::unique_ptr<Upload> begin_ref(std::string_view filename, std::uint64_t size) const;
+  std::pair<std::string, std::string> finish_ref(Upload& upload);  // {id, kind}: refs/<sha256-16hex>.<ext>, picture|video|audio
   std::filesystem::path ref_path(std::string_view id) const;  // empty if missing
   output_name::ReservedPath reserve_output(const nlohmann::json& page_state) const;
   void write_sidecar(const std::filesystem::path& output, nlohmann::json page_state, double seconds = 0) const;

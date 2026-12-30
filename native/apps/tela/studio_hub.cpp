@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <stdexcept>
 #include <utility>
 
 namespace tela::cli::studio {
@@ -27,6 +26,8 @@ const char* phase_name(Phase p) {
   }
   return "idle";
 }
+
+constexpr auto k_held_period = std::chrono::milliseconds(250);  // the page polls at about this rate
 
 std::uint64_t to_mb(std::size_t bytes) { return std::uint64_t(bytes) >> 20; }
 
@@ -56,7 +57,7 @@ bool Hub::watching() const {
 
 void Hub::begin(std::string output_name) {
   std::lock_guard<std::mutex> lock(mu_);
-  phase_ = Phase::starting, is_studio_ = true, is_stopping_ = false;
+  phase_ = owner_ == Owner::agent ? Phase::waiting : Phase::starting, is_studio_ = true;
   studio_seconds_ = 0;
   output_ = std::move(output_name), error_.clear();
   peak_bytes_ = 0;
@@ -86,11 +87,12 @@ void Hub::reloading(bool on) {
   is_reloading_ = on;
 }
 
-void Hub::run(bool is_studio) {
+void Hub::enter(bool is_studio) {
+  std::lock_guard<std::mutex> lock(mu_);
   owner_ = is_studio ? Owner::studio : Owner::agent;
-  turn_start_ = std::chrono::steady_clock::now();
+  turn_start_ = Clock::now();
   agent_phase_ = Phase::idle;
-  if (is_studio && is_studio_) phase_ = Phase::starting;
+  if (is_studio_) phase_ = is_studio ? Phase::starting : Phase::waiting;
   step_ = steps_ = block_ = blocks_ = 0;
   resident_blocks_ = total_blocks_ = 0;  // the page's "this render" box must not show the previous render's
   stage_ms_ = 0.0, encode_ms_ = dit_ms_ = decode_ms_ = -1.0;
@@ -107,65 +109,29 @@ void Hub::sample(std::size_t held) {
   peak_bytes_ = std::max(peak_bytes_, held);
 }
 
-void Hub::enter(std::unique_lock<std::mutex>& render, bool is_studio) {
-  constexpr auto k_retry = std::chrono::milliseconds(10);  // others hold the lock briefly without a ticket: load, /free
-  std::unique_lock<std::mutex> lock(mu_);
-  const std::uint64_t ticket = next_ticket_++;
-  tickets_.push_back(ticket);
-  while (true) {
-    if (is_studio && is_studio_ && is_stopping_) {
-      tickets_.erase(std::find(tickets_.begin(), tickets_.end(), ticket));
-      turn_.notify_all();
-      throw std::runtime_error("cancelled");
-    }
-    const bool is_next = tickets_.front() == ticket;
-    if (is_next && render.try_lock()) break;
-    if (is_studio && is_studio_) phase_ = Phase::waiting;
-    if (is_next) turn_.wait_for(lock, k_retry);
-    else turn_.wait(lock);
-  }
-  run(is_studio);
+void Hub::leave() noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (owner_ == Owner::studio) studio_seconds_ = std::chrono::duration<double>(Clock::now() - turn_start_).count();
+  owner_ = Owner::none;
 }
 
-void Hub::leave(std::unique_lock<std::mutex>& render) noexcept {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (owner_ == Owner::studio) studio_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - turn_start_).count();
-  owner_ = Owner::none;
-  tickets_.pop_front();
-  render.unlock();  // under mu_, so while mu_ is held owner_ names the render the engine is on
-  turn_.notify_all();
+void Hub::refresh_held(const tela_engine* engine) noexcept {
+  held_.store(engine ? tela_vram_held(engine) : 0, std::memory_order_relaxed);
+}
+
+void Hub::follow(const tela_engine* engine, const tela_progress_event& ev) {
+  if (!watching()) return;
+  observe(ev);
+  const Clock::time_point now = Clock::now();
+  if (now < next_held_) return;
+  next_held_ = now + k_held_period;
+  refresh_held(engine);
+  sample(held());
 }
 
 double Hub::studio_seconds() const {
   std::lock_guard<std::mutex> lock(mu_);
   return studio_seconds_;
-}
-
-void Hub::stop_studio(const Cancel& cancel) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (!is_studio_) return;
-  is_stopping_ = true;
-  if (owner_ == Owner::studio && cancel) cancel();
-  turn_.notify_all();
-}
-
-void Hub::repeat_stop(const Cancel& cancel) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (is_stopping_ && owner_ == Owner::studio && cancel) cancel();
-}
-
-void Hub::cancel_agent(const Cancel& cancel) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (owner_ == Owner::agent && cancel) cancel();
-}
-
-Turn::Turn(std::mutex& render_mu, Hub* hub, bool is_studio) : lock_(render_mu, std::defer_lock), hub_(hub) {
-  if (hub_) hub_->enter(lock_, is_studio);
-  else lock_.lock();
-}
-
-Turn::~Turn() {
-  if (hub_) hub_->leave(lock_);
 }
 
 void Hub::store_tiles(int tile_w, int tile_h, int count, std::vector<std::uint8_t> rgb) {
@@ -252,10 +218,10 @@ void Hub::observe(const tela_progress_event& ev) {
   }
 }
 
-nlohmann::json Hub::state(std::uint64_t vram_free_mb, std::uint64_t vram_total_mb, std::size_t held_bytes) const {
+nlohmann::json Hub::state(std::uint64_t vram_free_mb, std::uint64_t vram_total_mb) const {
   std::lock_guard<std::mutex> lock(mu_);
   const std::uint64_t used = vram_total_mb > vram_free_mb ? vram_total_mb - vram_free_mb : 0;
-  const std::uint64_t held = to_mb(held_bytes);
+  const std::uint64_t held = to_mb(this->held());
   return {
       {"phase", phase_name(phase_)},
       {"owner", owner_ == Owner::studio ? "studio" : owner_ == Owner::agent ? "agent" : ""},
