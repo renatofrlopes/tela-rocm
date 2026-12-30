@@ -1,6 +1,7 @@
 #include "models/common/quantize.h"
 #include "models/h3/dit_weights_internal.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 
 #include "core/capacity.h"
 #include "core/log.h"
@@ -286,7 +287,7 @@ LayerPayload inspect_w4a4_layer(const Safetensors& file, const std::filesystem::
 
 LayerPayload inspect_nvfp4_layer(const Safetensors& file, const std::filesystem::path& path, const std::string& pfx,
                                  const quant::LinearSpec& sp) {
-  if (const auto spec = quant::read_comfy_quant_spec(file, pfx);
+  if (const auto spec = quant::parse_comfy_quant(file, pfx);
       spec && spec->format.find("nvfp4") != std::string::npos) {
     throw std::runtime_error(path.string() + ": unsupported ComfyUI NVFP4 checkpoint (" + spec->source +
                              " uses CUTLASS 128x4 swizzled scales; export linear ModelOpt scales via "

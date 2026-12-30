@@ -628,10 +628,17 @@ void test_openai_error_envelope_and_wire_http() {
     require(final_resp.status == 200, "Expect: 100-continue then emits 200 OK");
   }
 
-  const std::string big_body = R"({"prompt":")" + std::string((1u << 20) + 4096, 'a') + R"("})";
-  const auto r413 = cli_http.Post("/v1/images/generations", big_body, "application/json");
-  require(r413 && r413->status == 413, "oversized body returns 413");
-  assert_openai_error_envelope(413, r413->body, "invalid_request_error", "413");
+  // tela-rocm: headers only. The server drains 256 KiB after a 413, so a longer body can reset the connection first.
+  const std::string big_head =
+      "POST /v1/images/generations HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+      std::to_string((1u << 20) + 4096) + "\r\nConnection: close\r\n\r\n";
+  auto big_sock = tela::serve_test::OwnedSocket::connect(server.port(), 5000);
+  require(tela::serve_test::send_all(big_sock.get(), big_head, 5000), "send oversized headers");
+  std::string big_carry;
+  const auto r413 = tela::serve_test::read_response(big_sock.get(), big_carry, 5000);
+  require(r413.status == 413, "oversized body returns 413");
+  assert_openai_error_envelope(413, r413.body, "invalid_request_error", "413");
 
   server.stop();
 }

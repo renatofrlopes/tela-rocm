@@ -80,7 +80,7 @@ text_encoder::WeightPrecision resolve_text_precision(const fs::path& te_path, co
 bool lora_files_equal(std::span<const lora::File> a, std::span<const lora::File> b) noexcept {
   if (a.size() != b.size()) return false;
   for (std::size_t i = 0; i < a.size(); ++i) {
-    if (a[i].path != b[i].path || a[i].strength != b[i].strength || a[i].apply != b[i].apply) return false;
+    if (a[i] != b[i]) return false;
   }
   return true;
 }
@@ -464,7 +464,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       }
 
       const std::string formatted = format_prompt(raw_prompt, !refs.empty());
-      const std::vector<std::int32_t> token_ids = text_encoder::tokenizer(*text_enc_).encode(formatted);
+      const std::vector<std::int32_t> token_ids = text_encoder::tokenizer(*text_enc_).encode(formatted, true);
       if (token_ids.empty()) {
         throw parse::ValidationError("ideogram4: formatted prompt produced zero tokens");
       }

@@ -112,16 +112,32 @@ target_include_directories(tela_utf8proc SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/thi
 target_compile_definitions(tela_utf8proc PUBLIC UTF8PROC_STATIC)
 target_compile_options(tela_utf8proc PRIVATE -w)
 
+# The vendored tokenizer skips every line of merges.txt that starts with '#', although 96 of them are merge rules, so it
+# splits "##" in a prompt into two tokens (sfumato-ai/tela#629). The file is hash-locked and the CUDA build uses it, so
+# this build compiles a corrected copy. Remove this once upstream has fixed it: the check below then fails.
+set(_tokenizer_src "${PROJECT_SOURCE_DIR}/third_party/seppia/text/tokenizer.cpp")
+set(_tokenizer_copy "${CMAKE_CURRENT_BINARY_DIR}/generated/seppia_tokenizer.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_tokenizer_src}")
+file(READ "${_tokenizer_src}" _tokenizer_text)
+string(REPLACE "line.starts_with('#')" "line.starts_with(\"#version:\")" _tokenizer_fixed "${_tokenizer_text}")
+if(_tokenizer_fixed STREQUAL _tokenizer_text)
+  message(FATAL_ERROR "third_party/seppia/text/tokenizer.cpp no longer skips '#' lines: drop the corrected copy")
+endif()
+file(CONFIGURE OUTPUT "${_tokenizer_copy}" CONTENT "@_tokenizer_fixed@" @ONLY)
+
 add_library(tela_seppia_text STATIC
-  third_party/seppia_text/text/unicode.cpp
-  third_party/seppia_text/text/pretokenize.cpp
-  third_party/seppia_text/seppia_pretokenize_bridge.cpp
+  third_party/seppia/text/unicode.cpp
+  third_party/seppia/text/pretokenize.cpp
+  "${_tokenizer_copy}"
 )
-target_include_directories(tela_seppia_text
-  PUBLIC ${PROJECT_SOURCE_DIR}/third_party/seppia_text/include
-  PRIVATE ${PROJECT_SOURCE_DIR}/third_party/seppia_text
+target_compile_definitions(tela_seppia_text PRIVATE SEPPIA_TEXT_NO_LOADER SEPPIA_TEXT_NO_GGUF)
+target_include_directories(tela_seppia_text BEFORE PRIVATE ${PROJECT_SOURCE_DIR}/third_party/seppia/shim)
+target_include_directories(tela_seppia_text SYSTEM
+  PUBLIC ${PROJECT_SOURCE_DIR}/third_party/seppia
+  PRIVATE ${PROJECT_SOURCE_DIR}/third_party
 )
-target_link_libraries(tela_seppia_text PRIVATE tela_utf8proc)
+target_link_libraries(tela_seppia_text PUBLIC tela_os_host PRIVATE tela_utf8proc)
+target_compile_options(tela_seppia_text PRIVATE -Wno-unused-function -Wno-unused-const-variable)
 
 add_library(tela_os_host STATIC
   src/core/os/cpu.cpp
@@ -149,16 +165,6 @@ if(WIN32)
   target_link_libraries(tela_seppia_serve PUBLIC ws2_32)
 endif()
 
-add_library(tela_text STATIC
-  src/text/bpe.cpp
-  src/text/tokenizer.cpp
-  src/text/tokenizer_json.cpp
-  src/text/tokenizer_sp.cpp
-)
-target_include_directories(tela_text PUBLIC src)
-target_include_directories(tela_text SYSTEM PRIVATE third_party)
-target_link_libraries(tela_text PUBLIC tela_os_host tela_seppia_text PRIVATE tela_utf8proc)
-
 # The host libraries: no GPU code, so their tests link nothing else.
 add_library(tela_core_host STATIC
   src/core/admission.cpp
@@ -172,6 +178,7 @@ add_library(tela_core_host STATIC
   src/core/perf.cpp
   src/core/safetensors.cpp
   src/core/spill_file.cpp
+  src/core/tier_plan.cpp
 )
 target_include_directories(tela_core_host PUBLIC src include)
 target_include_directories(tela_core_host SYSTEM PRIVATE third_party)
@@ -193,6 +200,7 @@ target_link_libraries(tela_memory_plan_host PUBLIC tela_core_host tela_types_hos
 
 add_library(tela_media_host STATIC
   src/models/common/fit.cpp
+  src/models/common/resample.cpp
   src/engine/media.cpp
   src/engine/media/png.cpp
   src/engine/media/stream.cpp
@@ -204,6 +212,7 @@ target_link_libraries(tela_media_host PUBLIC tela_memory_plan_host)
 
 add_library(tela_options_host STATIC
   src/models/common/dial.cpp
+  src/models/common/quant_meta.cpp
   src/models/common/spectral.cpp
   src/engine/options.cpp
   src/engine/probe_host.cpp
@@ -312,9 +321,8 @@ tela_hip_library(tela_common
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
   src/models/common/tile.cpp
-  src/models/common/resample.cpp
 )
-target_link_libraries(tela_common PUBLIC tela_nn tela_gpu tela_plan tela_text tela_options_host)
+target_link_libraries(tela_common PUBLIC tela_nn tela_gpu tela_plan tela_seppia_text tela_options_host)
 target_include_directories(tela_common SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_common PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 
@@ -598,11 +606,8 @@ if(TELA_TESTS)
   tela_add_host_test(serve_route_contract tests/cpu/serve/route_contract.cpp ${_serve_libs})
   tela_add_host_test(serve_router tests/cpu/serve/router.cpp ${_serve_libs})
   tela_add_host_test(wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_memory_plan_host)
-  tela_add_host_test(tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_text)
-  tela_add_host_test(tokenizer_encode_pool_threads_matrix tests/cpu/text/tokenizer_encode_pool_threads_matrix.cpp tela_text)
-  tela_add_host_test(tokenizer_sp_parallel_oracle tests/cpu/text/tokenizer_sp_parallel_oracle.cpp tela_text)
-  tela_add_host_test(tokenizer_encode_pool_tsan_torture tests/cpu/text/tokenizer_encode_pool_tsan_torture.cpp tela_text)
-  tela_add_host_test(tokenizer_cpu_topology_cgroup tests/cpu/text/tokenizer_cpu_topology_cgroup.cpp tela_text tela_core_host)
+  tela_add_host_test(magi2_wave0_spec tests/cpu/models/magi2_wave0_spec.cpp tela_options_host)
+  tela_add_host_test(ring_reset_tsan tests/cpu/core/ring_reset_tsan.cpp tela_core_host)
   add_executable(test_c_abi_layout_c11 tests/cpu/abi/c_abi_layout_c11.c)
   target_include_directories(test_c_abi_layout_c11 PRIVATE ${PROJECT_SOURCE_DIR}/include)
   set_target_properties(test_c_abi_layout_c11 PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
@@ -611,7 +616,6 @@ if(TELA_TESTS)
 
   # CPU tests: the CUDA build's list, without the ones that need the tela / tela_w4a4 shared libraries
   # (kernels_w4a4_c, c_abi_concurrency, c_abi_smoke, abi_exports), which this build does not make.
-  # tokenizer_cpu_topology_cgroup skips its tela.dll unload check for the same reason.
   tela_add_test(cpu ring_host_range_split tests/cpu/core/ring_host_range_split.cpp tela_core)
   tela_add_test(cpu h3_encode_evict_deferral tests/cpu/models/h3_encode_evict_deferral.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(cpu h3_dynamic_adaln_rank_cpu tests/cpu/models/h3_dynamic_adaln_rank_cpu.cpp tela_h3_dit tela_engine)
@@ -719,10 +723,6 @@ if(TELA_TESTS)
   tela_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp tela_cli_support tela_h3_audio_vae)
   target_compile_definitions(test_fuzz_corpus_replay PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_test(cpu c_abi_reentrant_preview_and_concurrent_tsan tests/cpu/abi/c_abi_reentrant_preview_and_concurrent_tsan.cpp tela_engine)
-  add_executable(test_seppia_pretokenize_smoke tests/cpu/text/seppia_pretokenize_smoke.cpp)
-  target_link_libraries(test_seppia_pretokenize_smoke PRIVATE tela_seppia_text)
-  add_test(NAME seppia_pretokenize_smoke COMMAND test_seppia_pretokenize_smoke)
-  set_tests_properties(seppia_pretokenize_smoke PROPERTIES LABELS "cpu")
   set_tests_properties(
     cli_combinations
     concurrency
@@ -746,7 +746,7 @@ if(TELA_TESTS)
     serve_auth
     serve_routes_model_and_virtual_clock
     streaming_video_io
-    tokenizer_cpu_topology_cgroup
+    ring_reset_tsan
     PROPERTIES RUN_SERIAL TRUE
   )
 
@@ -822,6 +822,10 @@ if(TELA_TESTS)
   tela_add_test(l0 pinned_overlap_repin_and_rollback tests/l0/pinned_overlap_repin_and_rollback.cpp tela_core)
   tela_add_test(l0 ring_mid_piece0_unwind_and_fifo tests/l0/ring_mid_piece0_unwind_and_fifo.cpp tela_core)
   tela_add_test(l0 ring_dual_lease tests/l0/ring_dual_lease.cu tela_core)
+  tela_add_test(l0 ring_reset_gpu tests/l0/ring_reset_gpu.cpp tela_core)
+  tela_add_test(l0 lora_sigma_gate tests/l0/lora_sigma_gate.cpp tela_lora tela_kernels)
+  tela_add_test(l0 magi2_attn_sinks_oracle tests/l0/magi2_attn_sinks_oracle.cpp tela_kernels tela_gpu)
+  tela_add_test(l0 magi2_wave0_ops_oracle tests/l0/magi2_wave0_ops_oracle.cu tela_common tela_wan_vae)
   tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)
 
   # Larger parity tests (moved to l1 upstream): the dense, sparse and conv kernels the port rewrote.
