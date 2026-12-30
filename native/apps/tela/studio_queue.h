@@ -1,7 +1,8 @@
 #pragma once
 
 #include "output_name.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
+#include "serve/router.h"
 #include "studio_hub.h"
 #include "studio_store.h"
 
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -26,8 +28,8 @@ inline constexpr std::size_t k_max_finished = 50;  // tells the page what ended;
 class Queue {  // tela-rocm: runs studio renders one at a time, in the order they were added, on its own thread
  public:
   struct Backend {
-    std::function<void(const RenderSpec&, const std::function<void(int)>& on_progress)> render;
-    std::function<void()> cancel;  // stops whatever the engine is rendering
+    std::function<std::shared_ptr<serve::SyncCancelToken>()> make_stop;  // one per render: stops it and no other
+    std::function<void(const RenderSpec&, const std::shared_ptr<serve::SyncCancelToken>& stop)> render;
   };
 
   Queue(Store& store, Hub& hub, Backend backend);
@@ -55,6 +57,7 @@ class Queue {  // tela-rocm: runs studio renders one at a time, in the order the
     RenderSpec spec;
     output_name::ReservedPath reserved;
     std::string output, error;  // output: the bare file name
+    std::shared_ptr<serve::SyncCancelToken> stop;  // set when it starts
   };
 
   void restore();

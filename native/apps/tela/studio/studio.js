@@ -8,6 +8,7 @@ const ORDER = ['idle', 'starting', 'waiting', 'encoding', 'sampling', 'decoding'
 const after = (phase, stage) => ORDER.indexOf(phase) > ORDER.indexOf(stage);
 const QUANT_PARTS = ['dit', 'text', 'vae-video-dec', 'attn-dense', 'attn-sparse'];
 const MAX_UPLOAD = 2 * 1024 * 1024 * 1024;  // the server's /studio/upload limit
+const UPLOAD_PIECE = 8 * 1024 * 1024;        // the most one /studio/upload request may carry
 const TAG = { picture: 'Picture', video: 'Video', audio: 'Audio' };
 const EXT_KIND = {
   png: 'picture', jpg: 'picture', jpeg: 'picture', webp: 'picture',
@@ -102,23 +103,30 @@ function slotsUsed() {
   return !$('frame-slots').hidden && !!(page.slots.first_frame || page.slots.last_frame);
 }
 
-async function upload(file) {  // -> {id, kind}; throws with the text the chip shows
+async function upload(file) {  // in pieces -> {id, kind}; throws with the text the chip shows
   if (file.size > MAX_UPLOAD) throw new Error('file over 2 GiB');
-  let res;
-  try {
-    res = await fetch('/studio/upload', {
-      method: 'POST',
-      headers: { 'X-Filename': encodeURIComponent(file.name), 'Content-Type': 'application/octet-stream' },
-      body: file,
-    });
-  } catch {
-    throw new Error('upload failed (network error)');
+  let token = '';
+  for (let at = 0; ; at += UPLOAD_PIECE) {
+    const headers = {
+      'X-Filename': encodeURIComponent(file.name), 'X-Upload-Size': String(file.size), 'X-Upload-Offset': String(at),
+      'Content-Type': 'application/octet-stream',
+    };
+    if (token) headers['X-Upload-Token'] = token;
+    let res;
+    try {
+      res = await fetch('/studio/upload', { method: 'POST', headers, body: file.slice(at, at + UPLOAD_PIECE) });
+    } catch {
+      throw new Error('upload failed (network error)');
+    }
+    const body = await res.json().catch(() => null);
+    if (res.status === 413) throw new Error('file over 2 GiB');
+    if (!res.ok) throw new Error(errorText(body, res.status));
+    if (body.id) {
+      rememberName(body.id, file.name);
+      return body;
+    }
+    token = body.token;
   }
-  const body = await res.json().catch(() => null);
-  if (res.status === 413) throw new Error('file over 2 GiB');
-  if (!res.ok) throw new Error(errorText(body, res.status));
-  rememberName(body.id, file.name);
-  return body;
 }
 
 function addFiles(files) {

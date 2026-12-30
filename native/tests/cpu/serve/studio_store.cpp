@@ -15,12 +15,11 @@ using nlohmann::json;
 
 namespace {
 
-std::pair<std::string, std::string> put(Store& store, std::string_view name, const std::string& bytes) {
-  return store.put_ref(name, bytes.size(), [&](const Store::Sink& sink) {  // pushed in 1 MiB pieces, as httplib does
-    for (std::size_t pos = 0; pos < bytes.size(); pos += 1 << 20)
-      if (!sink(bytes.data() + pos, std::min<std::size_t>(1 << 20, bytes.size() - pos))) return false;
-    return true;
-  });
+std::pair<std::string, std::string> put(Store& store, std::string_view name, std::string_view bytes) {  // in 1 MiB pieces
+  const auto upload = store.begin_ref(name, bytes.size());
+  for (std::size_t pos = 0; pos < bytes.size(); pos += 1 << 20) upload->append(bytes.substr(pos, 1 << 20));
+  check::require(upload->is_complete() && upload->received() == bytes.size(), "every byte arrived");
+  return store.finish_ref(*upload);
 }
 
 std::size_t count_files(const fs::path& dir) {
@@ -72,15 +71,15 @@ void test_put_ref_kind(const fs::path& root) {
   bool param_ok = false;
   try { put(store, "a.exe", "4"); } catch (const cli::BadRequest& e) { param_ok = e.param == "filename"; }
   check::require(param_ok, "exe BadRequest param is filename");
-  check::require(!check::error_of([&] {
-    store.put_ref("s.png", 100, [](const Store::Sink& sink) { return sink("abc", 3); });
-  }).empty(), "short upload throws");
-  check::require(!check::error_of([&] {
-    store.put_ref("s.png", 2, [](const Store::Sink& sink) { return sink("abc", 3); });
-  }).empty(), "an upload longer than its declared size throws");
-  check::require(!check::error_of([&] {
-    store.put_ref("s.png", 3, [](const Store::Sink&) { return false; });
-  }).empty(), "a cut feed throws");
+  {
+    const auto cut = store.begin_ref("s.png", 100);
+    cut->append("abc");
+    check::require(!cut->is_complete() && !check::error_of([&] { store.finish_ref(*cut); }).empty(), "short upload throws");
+    const auto over = store.begin_ref("s.png", 4);
+    over->append("abc");
+    check::require(!check::error_of([&] { over->append("de"); }).empty(), "an upload longer than its declared size throws");
+  }
+  check::require(count_files(root / "kind/.studio/refs") == 3, "uploads that failed leave nothing behind");
 }
 
 void test_put_ref_threads(const fs::path& root) {
@@ -98,15 +97,13 @@ void test_put_ref_threads(const fs::path& root) {
   check::require(count_files(root / "threads/.studio/refs") == 4, "no stray temp files");
 }
 
-void test_put_ref_throwing_reader(const fs::path& root) {
+void test_abandoned_upload(const fs::path& root) {
   Store store(root / "throw");
-  check::require(!check::error_of([&] {
-    const std::string chunk(1 << 20, 'x');
-    store.put_ref("a.png", 3 << 20, [&](const Store::Sink& sink) -> bool {
-      (void)sink(chunk.data(), chunk.size());
-      throw std::runtime_error("disconnect");
-    });
-  }).empty(), "feed exception propagates");
+  {
+    const auto upload = store.begin_ref("a.png", 3 << 20);
+    upload->append(std::string(1 << 20, 'x'));
+    check::require(count_files(root / "throw/.studio/refs") == 1, "the pieces go to disk as they arrive");
+  }
   check::require(count_files(root / "throw/.studio/refs") == 0, "no .part left behind");
 }
 
@@ -308,7 +305,7 @@ int main() {
     test_put_ref_dedup(root);
     test_put_ref_kind(root);
     test_put_ref_threads(root);
-    test_put_ref_throwing_reader(root);
+    test_abandoned_upload(root);
     test_put_ref_other_extension(root);
     test_to_spec_options(root);
     test_to_spec_policy(root);

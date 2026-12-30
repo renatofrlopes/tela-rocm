@@ -1,8 +1,6 @@
 #include "studio_store.h"  // tela-rocm
 
-#include "core/os.h"
 #include "core/parse.h"
-#include "core/sha256.h"
 
 #include <algorithm>
 #include <cctype>
@@ -11,9 +9,7 @@
 #include <atomic>
 #include <cstdio>
 #include <fstream>
-#include <functional>
 #include <set>
-#include <thread>
 #include <vector>
 
 namespace tela::cli::studio {
@@ -131,52 +127,56 @@ Store::Store(fs::path output_dir) : dir_(std::move(output_dir)), refs_(dir_ / ".
   fs::create_directories(jobs_);
 }
 
-std::pair<std::string, std::string> Store::put_ref(std::string_view filename, std::uint64_t size, const Feed& feed) {
-  const fs::path name(std::string{filename});
-  std::string ext = lower(name.extension().string());
-  if (!ext.empty()) ext.erase(0, 1);
-  const std::string kind = ref_kind(ext);
-  if (kind.empty()) throw BadRequest("unsupported file type '" + std::string(filename) + "'", "filename");
+Upload::Upload(fs::path name, std::string ext, fs::path part, std::uint64_t size)
+    : name_(std::move(name)), part_(std::move(part)), ext_(std::move(ext)), size_(size), file_(os::open_file_write(part_)) {
+  if (!file_) throw std::runtime_error("cannot write " + parse::utf8_from_path(part_));
+}
 
-  static std::atomic<std::uint64_t> seq{0};  // one temp file per call: uploads run one thread per connection
-  const fs::path part = refs_ / ("upload-" + std::to_string(seq.fetch_add(1)) + "-" +
-                                 std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + ".part");
-  struct Drop {  // removes the temp file on every exit path, including a throwing feed
-    const fs::path& path;
-    ~Drop() { std::error_code ec; fs::remove(path, ec); }
-  } drop{part};
-  Sha256 hash;
-  {
-    File out(part);
-    if (!out.fp) throw std::runtime_error("cannot write " + part.string());
-    std::uint64_t left = size;
-    bool is_written = true;
-    const bool is_fed = feed([&](const char* data, std::size_t n) {
-      if (n > left) return false;  // more than the declared size
-      hash.update(data, n);
-      is_written = out.write(data, n) && is_written;
-      left -= n;
-      return true;
-    });
-    if (!is_fed || left != 0 || !out.close() || !is_written)
-      throw BadRequest("upload did not deliver exactly " + std::to_string(size) + " bytes", "file");
-  }
-  const std::string id = hash.hex16();
-  std::string out_kind = kind;  // identical bytes under another extension reuse the stored file and kind
+Upload::~Upload() {
+  if (file_) std::fclose(file_);
+  std::error_code ec;
+  fs::remove(part_, ec);  // already moved if finish_ref kept it
+}
+
+void Upload::append(std::string_view bytes) {
+  if (bytes.size() > size_ - received_)
+    throw BadRequest("upload did not deliver exactly " + std::to_string(size_) + " bytes", "file");
+  if (std::fwrite(bytes.data(), 1, bytes.size(), file_) != bytes.size())
+    throw std::runtime_error("cannot write " + parse::utf8_from_path(part_));
+  hash_.update(bytes.data(), bytes.size());
+  received_ += bytes.size();
+}
+
+std::unique_ptr<Upload> Store::begin_ref(std::string_view filename, std::uint64_t size) const {
+  const fs::path name = parse::path_from_utf8(std::string(filename));
+  std::string ext = lower(parse::utf8_from_path(name.extension()));
+  if (!ext.empty()) ext.erase(0, 1);
+  if (ref_kind(ext).empty()) throw BadRequest("unsupported file type '" + std::string(filename) + "'", "filename");
+  static std::atomic<std::uint64_t> seq{0};  // one temp file per upload: they run side by side
+  fs::path part = refs_ / ("upload-" + std::to_string(os::process_id()) + "-" + std::to_string(seq.fetch_add(1)) + ".part");
+  return std::unique_ptr<Upload>(new Upload(name, std::move(ext), std::move(part), size));
+}
+
+std::pair<std::string, std::string> Store::finish_ref(Upload& upload) {
+  const bool is_closed = std::fclose(std::exchange(upload.file_, nullptr)) == 0;
+  if (!upload.is_complete()) throw BadRequest("upload did not deliver exactly " + std::to_string(upload.size_) + " bytes", "file");
+  if (!is_closed) throw std::runtime_error("cannot write " + parse::utf8_from_path(upload.part_));
+  const std::string id = upload.hash_.hex16();
+  std::string kind = ref_kind(upload.ext_);  // identical bytes under another extension reuse the stored file and kind
   if (const fs::path have = ref_path(id); !have.empty()) {
     std::string have_ext = lower(have.extension().string());
     if (!have_ext.empty()) have_ext.erase(0, 1);
-    out_kind = ref_kind(have_ext);
+    kind = ref_kind(have_ext);
   } else {
-    os::atomic_replace(part, refs_ / (id + "." + ext), true);
+    os::atomic_replace(upload.part_, refs_ / (id + "." + upload.ext_), true);
   }
 
   const std::lock_guard<std::mutex> lock(index_mu_);
   json index = read_json(refs_ / "index.json");
   if (!index.is_object()) index = json::object();
-  index[id] = name.filename().string();
+  index[id] = parse::utf8_from_path(upload.name_.filename());
   write_atomic(refs_ / "index.json", index.dump());
-  return {id, out_kind};
+  return {id, kind};
 }
 
 fs::path Store::ref_path(std::string_view id) const {
@@ -323,7 +323,7 @@ RenderSpec to_spec(const json& s, const Store& store, const fs::path& out) {
     job.prompt = text("prompt");
     job.prompt_neg = text("prompt_neg");
     current = "size", job.size = text("size");
-    if (!job.size.empty()) apply_size_spec(job.size, job.width, job.height, job.options, "size");
+    if (!job.size.empty()) apply_size_dims(job.size, job.width, job.height, job.options, "size");
     if (const std::string audio = text("audio"); !audio.empty()) {
       if (!is_audio_mode_word(audio)) throw BadRequest("audio must be forced, generate or none, got '" + audio + "'", "audio");
       job.options.push_back("audio=" + audio);

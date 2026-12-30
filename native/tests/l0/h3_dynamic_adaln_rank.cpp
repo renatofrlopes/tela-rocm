@@ -390,18 +390,13 @@ int main(int argc, char** argv) {
     build_synthetic_rank12_model(m, ckpt_path, facts, stream);
     require(m.weights.curve_dim == k_rank, "model.weights.curve_dim must be 12");
 
-#if defined(TELA_HIP)
-    // tela-rocm: step 0 only warms up and step 1 captures, so a replay needs a third step.
     const Request req = make_request(3, fast ? 2 : 4);
-    // tela-rocm: the tight budget below would turn on qkv chunking, which reuses the previous step's statistics and so
-    // is not bit-exact. Keep it off to compare streamed and resident blocks alone.
-    const plan::Settings attn_eager{.variant = plan::Variant::dense, .qkv_chunk = 0, .cuda_graph = plan::CudaGraph::off};
-    const plan::Settings attn_graph{.variant = plan::Variant::dense, .qkv_chunk = 0, .cuda_graph = plan::CudaGraph::on};
-#else
-    const Request req = make_request(2, fast ? 2 : 4);
-    const plan::Settings attn_eager{.variant = plan::Variant::dense, .cuda_graph = plan::CudaGraph::off};
-    const plan::Settings attn_graph{.variant = plan::Variant::dense, .cuda_graph = plan::CudaGraph::on};
-#endif
+    plan::Settings attn_eager{};
+    attn_eager.variant = plan::Variant::dense;
+    attn_eager.cuda_graph = plan::CudaGraph::off;
+    attn_eager.qkv_chunk = 0;
+    plan::Settings attn_graph = attn_eager;
+    attn_graph.cuda_graph = plan::CudaGraph::on;
 
     model::prepare(m, req, attn_graph, 0, stream);
     require(m.buffers.curve_dim == k_rank, "buffers.curve_dim must be synced to 12");
