@@ -12,6 +12,7 @@
 #include "serve_cuda.h"
 #include "studio_serve.h"  // tela-rocm
 #include "tela/engine.h"
+#include "tela/version.h"
 
 #include <nlohmann/json.hpp>
 
